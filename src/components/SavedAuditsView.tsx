@@ -62,8 +62,13 @@ export const SavedAuditsView: React.FC<Props> = ({
 
   const filteredAudits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const myEmail = (currentUser?.email || '').trim().toLowerCase();
     return audits.filter((audit) => {
-      if (isAdmin && selectedAuditorEmail !== 'all') {
+      if (!isAdmin) {
+        if (!myEmail || (audit.auditorEmail || '').trim().toLowerCase() !== myEmail) {
+          return false;
+        }
+      } else if (selectedAuditorEmail !== 'all') {
         if ((audit.auditorEmail || '').trim().toLowerCase() !== selectedAuditorEmail) {
           return false;
         }
@@ -86,7 +91,7 @@ export const SavedAuditsView: React.FC<Props> = ({
       }
       return true;
     });
-  }, [audits, isAdmin, selectedAuditorEmail, searchQuery, selectedFilter]);
+  }, [audits, isAdmin, selectedAuditorEmail, searchQuery, selectedFilter, currentUser?.email]);
 
   const handleDelete = async (id: string) => {
     if (!isAdmin) return;
@@ -137,19 +142,25 @@ export const SavedAuditsView: React.FC<Props> = ({
         </button>
       </div>
 
-      {/* Admin Live Active Drafts Across All Auditors (Real-Time) */}
-      {isAdmin && (
+      {/* Live In-Progress Audit Drafts:
+          - Admin sees ALL auditors' ongoing live drafts
+          - Regular auditor sees ONLY their own ongoing audit synced between Mobile and PC */}
+      {(isAdmin || liveDrafts.length > 0) && (
         <div className="bg-gradient-to-br from-indigo-50/80 via-white to-blue-50/70 rounded-2xl p-4 sm:p-5 border border-indigo-200 shadow-sm space-y-3">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
               <Radio className="w-4 h-4 text-indigo-700" />
               <h2 className="text-sm font-black text-indigo-950">
-                Live In-Progress Auditor Drafts ({liveDrafts.length})
+                {isAdmin
+                  ? `Live In-Progress Auditor Drafts (${liveDrafts.length})`
+                  : 'My Ongoing Live Audit (Mobile ↔ PC Synced)'}
               </h2>
             </div>
             <span className="text-[11px] font-semibold text-indigo-700">
-              Admin-only real-time monitor across all auditor emails
+              {isAdmin
+                ? 'Admin-only real-time monitor across all auditor emails'
+                : 'Synced in real time for your account across Mobile & PC'}
             </span>
           </div>
 
@@ -162,68 +173,74 @@ export const SavedAuditsView: React.FC<Props> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {liveDrafts.map((draft) => {
-                const owner = draft.ownerEmail || 'Unknown Auditor';
-                const fName = draft.factoryInfo?.name || 'Untitled Factory Draft';
-                const sections: any[] = Array.isArray(draft.sections) ? draft.sections : [];
-                const totalCp = sections.reduce((acc, s) => acc + (s.checkpoints?.length || 0), 0);
-                const evalCp = sections.reduce(
-                  (acc, s) => acc + (s.checkpoints?.filter((c: any) => c.score)?.length || 0),
-                  0
-                );
-                const photoCount = sections.reduce(
-                  (acc, s) =>
-                    acc +
-                    (s.checkpoints?.reduce((cAcc: number, c: any) => cAcc + (c.images?.length || 0), 0) || 0),
-                  0
-                );
-                const updatedStr = draft.updatedAt
-                  ? new Date(draft.updatedAt).toLocaleString()
-                  : 'Just now';
+              {liveDrafts
+                .filter((d) => {
+                  if (isAdmin) return true;
+                  const myEmail = (currentUser?.email || '').trim().toLowerCase();
+                  return myEmail && (d.ownerEmail || '').trim().toLowerCase() === myEmail;
+                })
+                .map((draft) => {
+                  const owner = draft.ownerEmail || 'Unknown Auditor';
+                  const fName = draft.factoryInfo?.name || 'Untitled Factory Draft';
+                  const sections: any[] = Array.isArray(draft.sections) ? draft.sections : [];
+                  const totalCp = sections.reduce((acc, s) => acc + (s.checkpoints?.length || 0), 0);
+                  const evalCp = sections.reduce(
+                    (acc, s) => acc + (s.checkpoints?.filter((c: any) => c.score)?.length || 0),
+                    0
+                  );
+                  const photoCount = sections.reduce(
+                    (acc, s) =>
+                      acc +
+                      (s.checkpoints?.reduce((cAcc: number, c: any) => cAcc + (c.images?.length || 0), 0) || 0),
+                    0
+                  );
+                  const updatedStr = draft.updatedAt
+                    ? new Date(draft.updatedAt).toLocaleString()
+                    : 'Just now';
 
-                return (
-                  <div
-                    key={draft.id || owner}
-                    className="bg-white rounded-xl p-3.5 border border-indigo-200 shadow-xs flex flex-col justify-between gap-2.5"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold truncate max-w-[200px]">
-                          <Mail className="w-3 h-3 shrink-0" />
-                          <span className="truncate">{owner}</span>
-                        </span>
-                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded shrink-0">
-                          {evalCp}/{totalCp} • {photoCount} Photos
-                        </span>
+                  return (
+                    <div
+                      key={draft.id || owner}
+                      className="bg-white rounded-xl p-3.5 border border-indigo-200 shadow-xs flex flex-col justify-between gap-2.5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold truncate max-w-[200px]">
+                            <Mail className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{owner}</span>
+                          </span>
+                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded shrink-0">
+                            {evalCp}/{totalCp} • {photoCount} Photos
+                          </span>
+                        </div>
+                        <h3 className="text-sm font-bold text-slate-900 truncate">{fName}</h3>
+                        <p className="text-[11px] text-slate-500">
+                          Auditor: <strong className="text-slate-700">{draft.factoryInfo?.auditorName || 'In Progress'}</strong> • {updatedStr}
+                        </p>
                       </div>
-                      <h3 className="text-sm font-bold text-slate-900 truncate">{fName}</h3>
-                      <p className="text-[11px] text-slate-500">
-                        Auditor: <strong className="text-slate-700">{draft.factoryInfo?.auditorName || 'In Progress'}</strong> • {updatedStr}
-                      </p>
+
+                      {onInspectLiveDraft && (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onInspectLiveDraft(draft, 'audit')}
+                            className="py-1.5 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <span>{isAdmin ? 'Live Checkpoints' : 'Resume Checkpoints'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onInspectLiveDraft(draft, 'report')}
+                            className="py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <span>{isAdmin ? 'Live Report' : 'View Live Report'}</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
-
-                    {onInspectLiveDraft && (
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onInspectLiveDraft(draft, 'audit')}
-                          className="py-1.5 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <span>Live Checkpoints</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onInspectLiveDraft(draft, 'report')}
-                          className="py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <span>Live Report</span>
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
           )}
         </div>

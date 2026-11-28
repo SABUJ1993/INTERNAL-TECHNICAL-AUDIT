@@ -192,16 +192,14 @@ export const Header: React.FC<Props> = ({
           {/* Signed-in User Profile & Role Badge (Admin vs Auditor) */}
           {user && (
             <div
-              className="flex items-center gap-2 px-2 py-1 sm:px-2.5 sm:py-1 rounded-xl bg-blue-950/55 border border-blue-400/35 shadow-xs max-w-[200px] sm:max-w-[300px]"
+              className="flex items-center gap-2 px-2 py-1 sm:px-3 sm:py-1 rounded-xl bg-blue-950/60 border border-blue-400/40 shadow-xs max-w-[230px] sm:max-w-[360px]"
               title={`${user.name} (${user.email}) — ${isAdmin ? 'Admin' : 'Auditor'}`}
             >
-              <div className="hidden sm:flex flex-col items-end leading-tight min-w-0">
-                <div className="flex items-center gap-1.5 max-w-full">
-                  <span className="text-[11px] font-extrabold text-white truncate">
-                    {user.name || user.email?.split('@')[0]}
-                  </span>
-                </div>
-                <span className="text-[10px] text-blue-200 font-mono truncate max-w-[180px]">
+              <div className="flex flex-col items-end leading-tight min-w-0">
+                <span className="text-[10px] sm:text-[11px] font-extrabold text-white truncate max-w-[130px] sm:max-w-[230px]">
+                  {user.name || user.email?.split('@')[0]}
+                </span>
+                <span className="text-[9px] sm:text-[10px] text-blue-200 font-mono truncate max-w-[130px] sm:max-w-[230px]">
                   {user.email}
                 </span>
               </div>
@@ -246,24 +244,6 @@ export const Header: React.FC<Props> = ({
           )}
         </div>
       </div>
-
-      {/* Mobile Compact User Identity Strip */}
-      {user && (
-        <div className="sm:hidden bg-blue-950/60 border-t border-blue-500/25 px-3 py-1 flex items-center justify-between gap-2 text-[10px]">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="font-extrabold text-white truncate">{user.name || user.email?.split('@')[0]}</span>
-            <span className="text-blue-300">•</span>
-            <span className="font-mono text-blue-200 truncate">{user.email}</span>
-          </div>
-          <span
-            className={`px-1.5 py-0.2 rounded font-black uppercase shrink-0 ${
-              isAdmin ? 'bg-amber-400 text-slate-950' : 'bg-cyan-400 text-slate-950'
-            }`}
-          >
-            {isAdmin ? 'Admin' : 'Auditor'}
-          </span>
-        </div>
-      )}
 
       {/* Main Tab Bar Navigation: Royal Blue sub-bar with crisp active white pills + Submit Audit at far right */}
       <div className="bg-blue-900/90 border-t border-blue-500/30 px-3 sm:px-6 lg:px-8 xl:px-10">

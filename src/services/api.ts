@@ -747,6 +747,32 @@ export function isValidPhotoUrl(url?: string | null): boolean {
   return url.startsWith('data:image/') || url.startsWith('http://') || url.startsWith('https://');
 }
 
+export function hasMeaningfulDraftContent(draft: any): boolean {
+  if (!draft || typeof draft !== 'object') return false;
+  const f = draft.factoryInfo;
+  if (f) {
+    if (typeof f.name === 'string' && f.name.trim()) return true;
+    if (typeof f.address === 'string' && f.address.trim()) return true;
+    if (typeof f.auditReportNo === 'string' && f.auditReportNo.trim()) return true;
+    if (typeof f.openingMeetingPhoto === 'string' && f.openingMeetingPhoto.trim()) return true;
+    if (Array.isArray(f.factoryOutlookPhotos) && f.factoryOutlookPhotos.length > 0) return true;
+    if (Array.isArray(f.facilities) && f.facilities.length > 0) return true;
+    if (Array.isArray(f.certifications) && f.certifications.some((c: any) => c?.selected || c?.photo)) return true;
+  }
+  if (Array.isArray(draft.sections)) {
+    for (const sec of draft.sections) {
+      if (!Array.isArray(sec?.checkpoints)) continue;
+      for (const cp of sec.checkpoints) {
+        if (cp?.score !== null && cp?.score !== undefined) return true;
+        if (typeof cp?.notes === 'string' && cp.notes.trim()) return true;
+        if (Array.isArray(cp?.images) && cp.images.length > 0) return true;
+        if (cp?.isCustom || cp?.isUpdated) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Merges a remote or light draft into current local state WITHOUT ever wiping out
  * real image dataUrls with 'image-attached' or 'attached' placeholders.
@@ -950,7 +976,7 @@ export async function saveActiveDraftImmediate(
                 updatedAt,
                 error: 'Saved locally; cloud sync timed out',
               }),
-            5000
+            15000
           )
         ),
       ]);
@@ -973,6 +999,11 @@ export function saveActiveDraft(
     .trim()
     .toLowerCase();
   if (!currentEmail) return;
+
+  // Guard: never overwrite an ongoing Mobile/PC remote draft with an untouched blank workspace
+  if (!isExplicitDelete && draft && !hasMeaningfulDraftContent(draft)) {
+    return;
+  }
 
   const updatedAt = new Date().toISOString();
   const stampedDraft = draft
@@ -1015,10 +1046,10 @@ export function saveActiveDraft(
     }
   }, serverDelay);
 
-  // 4. Debounced Firestore Cloud Sync (8s on content edits so daily write quota stays safe)
+  // 4. Debounced Firestore Cloud Sync (2.5s on content edits so Mobile <-> PC syncs quickly while debouncing typing)
   if (!skipFirestore && !isFirestoreWritePaused()) {
     if (firestoreAutoSyncTimer) clearTimeout(firestoreAutoSyncTimer);
-    const firestoreDelay = isExplicitDelete ? 150 : 8000;
+    const firestoreDelay = isExplicitDelete ? 150 : 2500;
     firestoreAutoSyncTimer = setTimeout(() => {
       try {
         const clientId = getClientDeviceId();
@@ -1091,17 +1122,35 @@ export async function fetchServerActiveDraft(userEmail?: string | null): Promise
   const effectiveEmail = (userEmail || getCurrentUser()?.email || '').trim().toLowerCase();
   if (!effectiveEmail) return null;
   try {
-    const res = await fetch(`/api/active-draft?email=${encodeURIComponent(effectiveEmail)}`);
+    const res = await fetch(`/api/active-draft?email=${encodeURIComponent(effectiveEmail)}`, {
+      cache: 'no-store',
+    });
     if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
       const data = await res.json();
       if (data && (data.factoryInfo || data.sections)) {
-        return data;
+        return await hydratePayloadPhotos(data);
       }
     }
   } catch (e) {
     console.warn('Could not fetch cloud draft', e);
   }
   return null;
+}
+
+export async function fetchAdminServerActiveDrafts(requesterEmail?: string | null): Promise<any[]> {
+  const email = (requesterEmail || '').trim().toLowerCase();
+  if (!isAuditorAdmin(email)) return [];
+  if (!(await isBackendServerAvailable())) return [];
+  try {
+    const res = await fetch(`/api/admin/active-drafts?email=${encodeURIComponent(email)}`, {
+      headers: { 'x-auditor-email': email },
+    });
+    if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    }
+  } catch {}
+  return [];
 }
 
 /**

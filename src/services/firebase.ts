@@ -163,16 +163,18 @@ function markPhotoKeySynced(photoKey: string) {
   } catch {}
 }
 
-const WRITE_PAUSE_STORAGE_KEY = 'ita_firestore_write_pause_until_v1';
+const WRITE_PAUSE_STORAGE_KEY = 'ita_firestore_write_pause_until_v2';
 const LAST_SYNC_SIG_STORAGE_KEY = 'ita_firestore_last_sync_sig_v1';
 
 let firestoreWriteBackoffUntil = (() => {
   try {
     if (typeof window !== 'undefined') {
+      localStorage.removeItem('ita_firestore_write_pause_until_v1');
       const raw = localStorage.getItem(WRITE_PAUSE_STORAGE_KEY);
       if (raw) {
         const parsed = Number(raw);
-        if (Number.isFinite(parsed)) return parsed;
+        if (Number.isFinite(parsed) && parsed > Date.now()) return parsed;
+        localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
       }
     }
   } catch {}
@@ -202,6 +204,16 @@ function saveLastSyncedSig(docId: string, sig: string) {
   } catch {}
 }
 
+function hashStringFNV1a(str: string): string {
+  let h = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(str.length / 256));
+  for (let i = 0; i < str.length; i += step) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
 function computeDraftContentSignature(draft: any): string {
   if (!draft) return 'NULL';
   try {
@@ -212,6 +224,8 @@ function computeDraftContentSignature(draft: any): string {
       cp: Array.isArray(s.checkpoints)
         ? s.checkpoints.map((c: any) => ({
             id: c.id,
+            tt: c.title || '',
+            ds: c.description || '',
             sc: c.score ?? null,
             nt: c.notes || '',
             rq: c.requirement || '',
@@ -355,9 +369,14 @@ async function ensureCloudPhotoStored(
     return dataUrl;
   }
 
-  // Build deterministic key using scope + photoId + length signature so replaced/edited photos get new key
-  const safeId = `${scopePrefix}_${photoId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-  const photoKey = `${safeId}_${dataUrl.length}`;
+  // Deterministic email+content key so photos uploaded in live draft are reused 100% on Submit Audit (0 extra writes)
+  const ownerSlug = (ownerEmail || scopePrefix || 'anon')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '_')
+    .slice(0, 48);
+  const safeId = `${ownerSlug}_${photoId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110);
+  const photoKey = `${safeId}_${dataUrl.length}_${hashStringFNV1a(dataUrl)}`;
 
   fetchedPhotoDataCache.set(photoKey, dataUrl);
 
@@ -383,7 +402,7 @@ async function ensureCloudPhotoStored(
             updatedAt: new Date().toISOString(),
           })
         ),
-        3500,
+        10000,
         'Cloud photo write timeout'
       );
       markPhotoKeySynced(photoKey);
@@ -391,10 +410,7 @@ async function ensureCloudPhotoStored(
     }
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
-    } else if (isWriteTimeoutError(err) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      // Firestore SDK stalls queued writes indefinitely when daily quota is exhausted; pause & halt SDK write stream
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
+      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
     }
     logFirestoreError(err, OperationType.WRITE, `${DRAFT_PHOTOS_COLLECTION}/${photoKey}`);
   }
@@ -404,7 +420,7 @@ async function ensureCloudPhotoStored(
     try {
       const url = await withTimeout(
         uploadPhotoToFirebaseStorage(photoKey, dataUrl),
-        3000,
+        6000,
         'Storage upload timeout'
       );
       if (url.startsWith('http')) {
@@ -424,6 +440,7 @@ async function resolveCloudPhotoRef(url?: string): Promise<string | undefined> {
   if (!url.startsWith(CLOUD_PHOTO_PREFIX)) return url;
 
   const photoKey = url.slice(CLOUD_PHOTO_PREFIX.length);
+  markPhotoKeySynced(photoKey);
   if (fetchedPhotoDataCache.has(photoKey)) {
     return fetchedPhotoDataCache.get(photoKey)!;
   }
@@ -431,7 +448,7 @@ async function resolveCloudPhotoRef(url?: string): Promise<string | undefined> {
   if (!db) return url;
   try {
     const photoRef = doc(db, DRAFT_PHOTOS_COLLECTION, photoKey);
-    const snap = await withTimeout(getDoc(photoRef), 3500, 'Photo fetch timeout');
+    const snap = await withTimeout(getDoc(photoRef), 6000, 'Photo fetch timeout');
     if (snap.exists()) {
       const data = snap.data();
       if (data?.dataUrl && typeof data.dataUrl === 'string') {
@@ -731,7 +748,7 @@ export async function syncDraftToFirestore(
 
     const offloadedDraft = await withTimeout(
       offloadPayloadPhotos(docId, baseDraft, normalizedEmail),
-      4500,
+      25000,
       'Photo offload timeout'
     );
     if (isFirestoreWritePaused()) {
@@ -746,23 +763,19 @@ export async function syncDraftToFirestore(
     if (serializedLen > 950000) {
       return { ok: false, error: 'Draft stored locally (cloud quota/size guard)' };
     }
-    await withTimeout(setDoc(docRef, cleanDraft, { merge: false }), 3500, 'Draft write timeout');
+    await withTimeout(setDoc(docRef, cleanDraft, { merge: false }), 8000, 'Draft write timeout');
     saveLastSyncedSig(docId, contentSig);
     return { ok: true, updatedAt: cleanDraft.updatedAt || updatedAt };
   } catch (err) {
     const quotaHit = isQuotaError(err);
-    const timeoutOnline =
-      isWriteTimeoutError(err) && (typeof navigator === 'undefined' || navigator.onLine !== false);
     if (quotaHit) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
-    } else if (timeoutOnline) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
+      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
     }
     logFirestoreError(err, OperationType.WRITE, path);
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
-      quotaPaused: quotaHit || timeoutOnline,
+      quotaPaused: quotaHit,
     };
   }
 }
@@ -943,15 +956,13 @@ export async function clearFirestoreDraft(
           updatedAt: new Date().toISOString(),
         })
       ),
-      3500,
+      6000,
       'Clear draft write timeout'
     );
     lastSyncedSigMap.delete(docId);
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
-    } else if (isWriteTimeoutError(err) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
+      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
     }
     logFirestoreError(err, OperationType.WRITE, path);
   }
@@ -972,12 +983,10 @@ export async function saveAuditToFirestore(report: AuditReportData): Promise<voi
         ? await offloadPayloadPhotos(`rep_${report.id}`, report, report.auditorEmail)
         : report;
     if (isFirestoreWritePaused() || !db) return;
-    await withTimeout(setDoc(docRef, sanitizeForFirestore(payloadToSave)), 4500, 'Save audit write timeout');
+    await withTimeout(setDoc(docRef, sanitizeForFirestore(payloadToSave)), 10000, 'Save audit write timeout');
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
-    } else if (isWriteTimeoutError(err) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      pauseFirestoreWrites(4 * 60 * 60 * 1000, true);
+      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
     }
     logFirestoreError(err, OperationType.WRITE, path);
   }
@@ -1059,19 +1068,81 @@ export function subscribeToAuditsForUser(
   }
 }
 
+function collectCloudPhotoKeys(payload: any): string[] {
+  const keys = new Set<string>();
+  const maybeAdd = (val?: string) => {
+    if (typeof val === 'string' && val.startsWith(CLOUD_PHOTO_PREFIX)) {
+      const k = val.slice(CLOUD_PHOTO_PREFIX.length).trim();
+      if (k) keys.add(k);
+    }
+  };
+  if (!payload || typeof payload !== 'object') return [];
+  if (payload.factoryInfo) {
+    maybeAdd(payload.factoryInfo.openingMeetingPhoto);
+    if (Array.isArray(payload.factoryInfo.factoryOutlookPhotos)) {
+      payload.factoryInfo.factoryOutlookPhotos.forEach((p: any) => maybeAdd(p?.dataUrl));
+    }
+    if (Array.isArray(payload.factoryInfo.certifications)) {
+      payload.factoryInfo.certifications.forEach((c: any) => maybeAdd(c?.photo));
+    }
+  }
+  if (Array.isArray(payload.sections)) {
+    payload.sections.forEach((sec: any) => {
+      if (Array.isArray(sec?.checkpoints)) {
+        sec.checkpoints.forEach((cp: any) => {
+          if (Array.isArray(cp?.images)) {
+            cp.images.forEach((img: any) => maybeAdd(img?.dataUrl));
+          }
+        });
+      }
+    });
+  }
+  if (Array.isArray(payload.capItems)) {
+    payload.capItems.forEach((cap: any) => {
+      if (Array.isArray(cap?.originalImages)) {
+        cap.originalImages.forEach((img: any) => maybeAdd(img?.dataUrl));
+      }
+      if (Array.isArray(cap?.closureImages)) {
+        cap.closureImages.forEach((img: any) => maybeAdd(img?.dataUrl));
+      }
+    });
+  }
+  return Array.from(keys);
+}
+
 /**
- * Deletes an audit record from Firestore
+ * Deletes an audit record AND its offloaded cloud photos from Firestore.
  * Strictly restricted to Admin: quality.bd.eng@gmail.com
  */
 export async function deleteAuditFromFirestore(id: string, requesterEmail?: string): Promise<boolean> {
   if (!db) return false;
-  if (requesterEmail && !isAuditorAdmin(requesterEmail)) {
+  if (!requesterEmail || !isAuditorAdmin(requesterEmail)) {
     throw new Error('Permission denied: Only the Admin (quality.bd.eng@gmail.com) can delete saved audits.');
   }
   const path = `${AUDITS_COLLECTION}/${id}`;
   try {
     const docRef = doc(db, AUDITS_COLLECTION, id);
-    await deleteDoc(docRef);
+    let photoKeys: string[] = [];
+    try {
+      const snap = await withTimeout(getDoc(docRef), 2500, 'Read audit before delete timeout');
+      if (snap.exists()) {
+        photoKeys = collectCloudPhotoKeys(snap.data());
+      }
+    } catch {}
+
+    await withTimeout(deleteDoc(docRef), 3500, 'Delete audit timeout');
+
+    if (photoKeys.length > 0 && db) {
+      await Promise.allSettled(
+        photoKeys.map((key) =>
+          withTimeout(deleteDoc(doc(db, DRAFT_PHOTOS_COLLECTION, key)), 2500, 'Delete photo doc timeout')
+        )
+      );
+      photoKeys.forEach((k) => {
+        syncedPhotoKeySet.delete(k);
+        fetchedPhotoDataCache.delete(k);
+      });
+    }
     return true;
   } catch (err) {
     logFirestoreError(err, OperationType.DELETE, path);

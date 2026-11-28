@@ -533,6 +533,34 @@ app.delete('/api/active-draft', (req, res) => {
 // Audits CRUD: Admin sees all; regular auditors only see their own auditorEmail audits (for CAP)
 const ADMIN_EMAIL = 'quality.bd.eng@gmail.com';
 
+app.get('/api/admin/active-drafts', (req, res) => {
+  const requester = ((req.headers['x-auditor-email'] as string) || (req.query.email as string) || '')
+    .toLowerCase()
+    .trim();
+  if (requester !== ADMIN_EMAIL.toLowerCase()) {
+    return res.status(403).json({ error: 'Permission denied: Admin access required.' });
+  }
+  try {
+    const drafts: any[] = [];
+    if (fs.existsSync(DRAFTS_DIR)) {
+      const files = fs.readdirSync(DRAFTS_DIR);
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(DRAFTS_DIR, file), 'utf-8'));
+          if (parsed && !parsed.clearedAt && (parsed.factoryInfo || parsed.sections) && parsed.ownerEmail) {
+            drafts.push({ id: file.replace(/\.json$/, ''), ...parsed });
+          }
+        } catch {}
+      }
+    }
+    drafts.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+    return res.json(drafts);
+  } catch {
+    return res.json([]);
+  }
+});
+
 app.get('/api/audits', (req, res) => {
   const requester = ((req.headers['x-auditor-email'] as string) || (req.query.email as string) || '')
     .toLowerCase()

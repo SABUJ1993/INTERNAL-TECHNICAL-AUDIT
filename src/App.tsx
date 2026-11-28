@@ -31,6 +31,7 @@ import {
   loadActiveDraft,
   loadActiveDraftAsync,
   fetchServerActiveDraft,
+  fetchAdminServerActiveDrafts,
   subscribeToLiveDraftStream,
   getClientDeviceId,
   mergeDraftPreservingPhotos,
@@ -44,6 +45,7 @@ import {
   clearDraftFromIndexedDB,
   isFirestoreWritePaused,
   isAuditorAdmin,
+  hasMeaningfulDraftContent,
 } from './services/api';
 import { subscribeToFirestoreDraft, clearFirestoreDraft } from './services/firebase';
 
@@ -219,6 +221,7 @@ export default function App() {
 
   const isRemoteUpdateRef = useRef(false);
   const isInitializedRef = useRef(false);
+  const isCloudReconciledRef = useRef(false);
   const hasLocalEditsSinceMountRef = useRef(false);
   const hasUnsyncedCloudChangesRef = useRef(false);
   const syncTimeoutRef = useRef<any>(null);
@@ -295,67 +298,128 @@ export default function App() {
     }
 
     const email = currentUser.email.trim().toLowerCase();
+    const adminAccess = isAuditorAdmin(email);
+
+    const mergeVisibleAudits = (incoming: AuditReportData[], base: AuditReportData[]) => {
+      const map = new Map<string, AuditReportData>();
+      [...base, ...incoming].forEach((a) => {
+        if (!a || !a.id) return;
+        const owner = (a.auditorEmail || '').trim().toLowerCase();
+        if (!adminAccess && owner !== email) return;
+        const prev = map.get(a.id);
+        if (!prev || new Date(a.updatedAt || a.createdAt).getTime() >= new Date(prev.updatedAt || prev.createdAt).getTime()) {
+          map.set(a.id, a);
+        }
+      });
+      return Array.from(map.values()).sort(
+        (a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime()
+      );
+    };
+
+    const mergeAdminDraftLists = (listA: any[], listB: any[]) => {
+      const map = new Map<string, any>();
+      [...listA, ...listB].forEach((d) => {
+        if (!d || d.clearedAt || (!d.factoryInfo && !d.sections)) return;
+        const ownerKey = (d.ownerEmail || d.id || '').trim().toLowerCase();
+        if (!ownerKey) return;
+        const prev = map.get(ownerKey);
+        if (!prev || new Date(d.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
+          map.set(ownerKey, d);
+        }
+      });
+      return Array.from(map.values()).sort(
+        (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+      );
+    };
+
     // Initial fast fetch (merges local IndexedDB + server + Firestore)
-    fetchAllAudits(email).then((list) => setSavedAudits(list));
+    fetchAllAudits(email).then((list) => setSavedAudits((prev) => mergeVisibleAudits(list, prev)));
 
     const unsubAudits = subscribeToAuditsForUser(email, (cloudAudits) => {
-      setSavedAudits(cloudAudits);
+      setSavedAudits((prev) => mergeVisibleAudits(cloudAudits, prev));
     });
 
     let unsubAdminDrafts = () => {};
-    if (isAuditorAdmin(email)) {
-      fetchAllActiveDraftsForAdmin(email).then((list) => setAdminLiveDrafts(list));
-      unsubAdminDrafts = subscribeToAllActiveDraftsForAdmin(email, (drafts) => {
-        setAdminLiveDrafts(drafts);
+    let adminPollTimer: any = null;
+    if (adminAccess) {
+      Promise.all([
+        fetchAllActiveDraftsForAdmin(email).catch(() => []),
+        fetchAdminServerActiveDrafts(email).catch(() => []),
+      ]).then(([fsList, srvList]) => {
+        setAdminLiveDrafts(mergeAdminDraftLists(fsList, srvList));
       });
+
+      unsubAdminDrafts = subscribeToAllActiveDraftsForAdmin(email, (drafts) => {
+        setAdminLiveDrafts((prev) => mergeAdminDraftLists(prev, drafts));
+      });
+
+      adminPollTimer = setInterval(() => {
+        fetchAdminServerActiveDrafts(email)
+          .then((srvList) => {
+            if (srvList.length > 0) {
+              setAdminLiveDrafts((prev) => mergeAdminDraftLists(prev, srvList));
+            }
+          })
+          .catch(() => {});
+      }, 10000);
     } else {
       setAdminLiveDrafts([]);
+      setInspectingDraftEmail(null);
     }
 
     return () => {
       unsubAudits();
       unsubAdminDrafts();
+      if (adminPollTimer) clearInterval(adminPollTimer);
     };
   }, [currentUser]);
 
-  // Admin real-time live inspection: when Admin opens an auditor's live draft, keep streaming updates live
+  // Admin real-time live inspection: when Admin opens an auditor's live draft, keep streaming updates live (Firestore + SSE)
   useEffect(() => {
     if (!currentUser?.email || !isAuditorAdmin(currentUser.email) || !inspectingDraftEmail) {
       return;
     }
 
-    const unsubInspect = subscribeToFirestoreDraft(
-      (remoteDraft) => {
-        if (!remoteDraft || (remoteDraft.clearedAt && !remoteDraft.factoryInfo && !remoteDraft.sections)) {
-          return;
-        }
-        const nextSections = normalizeAuditSections(remoteDraft.sections || DEFAULT_AUDIT_SECTIONS);
-        const nextFactory = {
-          ...DEFAULT_FACTORY_DATA,
-          ...(remoteDraft.factoryInfo || {}),
-        };
-        const syntheticId = `LIVE-${(remoteDraft.ownerEmail || inspectingDraftEmail).replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`;
-        const liveReport = calculateAuditReport(nextFactory, nextSections, syntheticId, remoteDraft.updatedAt);
-        liveReport.auditorEmail = remoteDraft.ownerEmail || inspectingDraftEmail;
-        isRemoteUpdateRef.current = true;
-        setCurrentReport(liveReport);
-        setFactoryInfo(nextFactory);
-        setSections(nextSections);
-        setSyncMessage(`Live Update from ${liveReport.auditorEmail}`);
-        if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-        syncTimeoutRef.current = setTimeout(() => {
-          setSyncMessage('Live Synced');
-        }, 2500);
-        setTimeout(() => {
-          isRemoteUpdateRef.current = false;
-        }, 400);
-      },
+    const handleInspectedDraft = (remoteDraft: any) => {
+      if (!remoteDraft || (remoteDraft.clearedAt && !remoteDraft.factoryInfo && !remoteDraft.sections)) {
+        return;
+      }
+      const nextSections = normalizeAuditSections(remoteDraft.sections || DEFAULT_AUDIT_SECTIONS);
+      const nextFactory = {
+        ...DEFAULT_FACTORY_DATA,
+        ...(remoteDraft.factoryInfo || {}),
+      };
+      const syntheticId = `LIVE-${(remoteDraft.ownerEmail || inspectingDraftEmail).replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`;
+      const liveReport = calculateAuditReport(nextFactory, nextSections, syntheticId, remoteDraft.updatedAt);
+      liveReport.auditorEmail = remoteDraft.ownerEmail || inspectingDraftEmail;
+      isRemoteUpdateRef.current = true;
+      setCurrentReport(liveReport);
+      setFactoryInfo(nextFactory);
+      setSections(nextSections);
+      setSyncMessage(`Live Update from ${liveReport.auditorEmail}`);
+      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = setTimeout(() => {
+        setSyncMessage('Live Synced');
+      }, 2500);
+      setTimeout(() => {
+        isRemoteUpdateRef.current = false;
+      }, 400);
+    };
+
+    const unsubInspectFirestore = subscribeToFirestoreDraft(
+      handleInspectedDraft,
+      undefined,
+      inspectingDraftEmail
+    );
+    const unsubInspectSse = subscribeToLiveDraftStream(
+      handleInspectedDraft,
       undefined,
       inspectingDraftEmail
     );
 
     return () => {
-      unsubInspect();
+      unsubInspectFirestore();
+      unsubInspectSse();
     };
   }, [inspectingDraftEmail, currentUser]);
 
@@ -413,6 +477,7 @@ export default function App() {
     const thisClientId = getClientDeviceId();
     let cancelled = false;
     isInitializedRef.current = false;
+    isCloudReconciledRef.current = false;
 
     const isDemoFactory = (d: any) =>
       d?.factoryInfo?.name === 'Northern Fashions Ltd.' ||
@@ -444,64 +509,84 @@ export default function App() {
       localDbPromise,
       fetchDraftFromFirestore(normalizedEmail).catch(() => null),
       fetchServerActiveDraft(normalizedEmail).catch(() => null),
-    ]).then(([localDbDraft, firestoreDraft, serverDraft]) => {
-      if (cancelled || editingReportIdRef.current) return;
+    ])
+      .then(([localDbDraft, firestoreDraft, serverDraft]) => {
+        if (cancelled || editingReportIdRef.current) return;
 
-      const localDbValid =
-        localDbDraft &&
-        (localDbDraft.factoryInfo || localDbDraft.sections) &&
-        !isDemoFactory(localDbDraft) &&
-        (!localDbDraft.ownerEmail || localDbDraft.ownerEmail.trim().toLowerCase() === normalizedEmail);
-      const localDbTs = localDbValid ? new Date(localDbDraft.updatedAt || 0).getTime() : 0;
+        const localDbValid =
+          localDbDraft &&
+          (localDbDraft.factoryInfo || localDbDraft.sections) &&
+          !isDemoFactory(localDbDraft) &&
+          (!localDbDraft.ownerEmail || localDbDraft.ownerEmail.trim().toLowerCase() === normalizedEmail);
+        const localHasContent = localDbValid && hasMeaningfulDraftContent(localDbDraft);
+        const localDbTs = localDbValid ? new Date(localDbDraft.updatedAt || 0).getTime() : 0;
 
-      const cloudCandidates: Array<{ source: string; draft: any; ts: number }> = [];
-      if (firestoreDraft && (firestoreDraft.factoryInfo || firestoreDraft.sections) && !isDemoFactory(firestoreDraft)) {
-        if (!firestoreDraft.ownerEmail || firestoreDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
-          cloudCandidates.push({
-            source: 'firestore',
-            draft: firestoreDraft,
-            ts: new Date(firestoreDraft.updatedAt || 0).getTime(),
-          });
+        const cloudCandidates: Array<{ source: string; draft: any; ts: number; hasContent: boolean }> = [];
+        if (firestoreDraft && (firestoreDraft.factoryInfo || firestoreDraft.sections) && !isDemoFactory(firestoreDraft)) {
+          if (!firestoreDraft.ownerEmail || firestoreDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
+            cloudCandidates.push({
+              source: 'firestore',
+              draft: firestoreDraft,
+              ts: new Date(firestoreDraft.updatedAt || 0).getTime(),
+              hasContent: hasMeaningfulDraftContent(firestoreDraft),
+            });
+          }
         }
-      }
-      if (serverDraft && (serverDraft.factoryInfo || serverDraft.sections) && !isDemoFactory(serverDraft)) {
-        if (!serverDraft.ownerEmail || serverDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
-          cloudCandidates.push({
-            source: 'server',
-            draft: serverDraft,
-            ts: new Date(serverDraft.updatedAt || 0).getTime(),
-          });
+        if (serverDraft && (serverDraft.factoryInfo || serverDraft.sections) && !isDemoFactory(serverDraft)) {
+          if (!serverDraft.ownerEmail || serverDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
+            cloudCandidates.push({
+              source: 'server',
+              draft: serverDraft,
+              ts: new Date(serverDraft.updatedAt || 0).getTime(),
+              hasContent: hasMeaningfulDraftContent(serverDraft),
+            });
+          }
         }
-      }
 
-      if (cloudCandidates.length > 0) {
-        cloudCandidates.sort((a, b) => a.ts - b.ts);
-        const newestCloud = cloudCandidates[cloudCandidates.length - 1];
-        const fromAnotherDevice =
-          !newestCloud.draft.senderClientId || newestCloud.draft.senderClientId !== thisClientId;
+        // Prefer meaningful drafts over empty placeholders regardless of clock skew
+        const meaningfulCloud = cloudCandidates.filter((c) => c.hasContent);
+        const rankedCloud = meaningfulCloud.length > 0 ? meaningfulCloud : cloudCandidates;
 
-        // Apply remote draft ONLY if it came from another device AND is strictly newer than both IndexedDB and any local edits
-        if (
-          fromAnotherDevice &&
-          newestCloud.ts > localDbTs &&
-          (!hasLocalEditsSinceMountRef.current || newestCloud.ts > lastLocalEditTsRef.current)
-        ) {
-          applyAuthoritativeDraft(newestCloud.draft, {
-            isAuthoritative: true,
-            persistToIdb: true,
-          });
-          return;
+        if (rankedCloud.length > 0) {
+          rankedCloud.sort((a, b) => a.ts - b.ts);
+          const newestCloud = rankedCloud[rankedCloud.length - 1];
+          const fromAnotherDevice =
+            !newestCloud.draft.senderClientId || newestCloud.draft.senderClientId !== thisClientId;
+
+          const shouldApplyBecauseLocalEmpty = !localHasContent && newestCloud.hasContent;
+          const shouldApplyBecauseNewer =
+            fromAnotherDevice && newestCloud.ts > localDbTs;
+
+          if (
+            (shouldApplyBecauseLocalEmpty || shouldApplyBecauseNewer) &&
+            (!hasLocalEditsSinceMountRef.current || newestCloud.ts > lastLocalEditTsRef.current)
+          ) {
+            applyAuthoritativeDraft(newestCloud.draft, {
+              isAuthoritative: true,
+              persistToIdb: true,
+            });
+            setSyncMessage('Synced Mobile/PC Live Draft');
+            if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+            syncTimeoutRef.current = setTimeout(() => {
+              setSyncMessage('Live Synced');
+            }, 2500);
+            return;
+          }
         }
-      }
 
-      // If IndexedDB had meaningfully newer unsynced local work, push it to Express SSE cleanly without burning Firestore startup writes
-      if (localDbValid && !hasLocalEditsSinceMountRef.current) {
-        const newestCloudTs = cloudCandidates.length > 0 ? cloudCandidates[cloudCandidates.length - 1].ts : 0;
-        if (localDbTs > newestCloudTs + 2000) {
-          saveActiveDraft(localDbDraft, false, normalizedEmail, true);
+        // If IndexedDB had meaningfully newer unsynced local work, push it to Express SSE cleanly without burning Firestore startup writes
+        if (localHasContent && !hasLocalEditsSinceMountRef.current) {
+          const newestCloudTs = meaningfulCloud.length > 0 ? meaningfulCloud[meaningfulCloud.length - 1].ts : 0;
+          if (localDbTs > newestCloudTs + 2000) {
+            saveActiveDraft(localDbDraft, false, normalizedEmail, true);
+          }
         }
-      }
-    });
+      })
+      .finally(() => {
+        if (!cancelled) {
+          isCloudReconciledRef.current = true;
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -522,8 +607,12 @@ export default function App() {
         if (remoteDraft.senderClientId && remoteDraft.senderClientId === getClientDeviceId()) {
           return;
         }
+        if (!hasMeaningfulDraftContent(remoteDraft)) {
+          return;
+        }
         const remoteTs = new Date(remoteDraft.updatedAt || 0).getTime();
-        if (remoteTs <= lastLocalEditTsRef.current) {
+        const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
+        if (!localIsEmpty && remoteTs <= lastLocalEditTsRef.current) {
           return;
         }
         if (hasLocalEditsSinceMountRef.current && Date.now() - lastLocalEditTsRef.current < 1500) {
@@ -568,8 +657,12 @@ export default function App() {
         }
 
         const remoteTs = new Date(remoteDraft?.updatedAt || remoteDraft?.clearedAt || 0).getTime();
+        const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
+        const remoteHasContent = hasMeaningfulDraftContent(remoteDraft);
+
         // Never overwrite local edits that are newer or made within the active typing window (1.5s)
-        if (remoteTs <= lastLocalEditTsRef.current) {
+        // Exception: if local workspace is untouched & blank while remote has real audit data, always sync it in
+        if (!(localIsEmpty && remoteHasContent) && remoteTs <= lastLocalEditTsRef.current) {
           return;
         }
         if (hasLocalEditsSinceMountRef.current && Date.now() - lastLocalEditTsRef.current < 1500) {
@@ -656,12 +749,15 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [factoryInfo, sections, currentUser, editingReportId]);
 
-  // Persist active tab & section locally (and via SSE) WITHOUT triggering Firestore quota writes
+  // Persist active tab & section locally (and via SSE) ONLY after cloud reconciliation and only if meaningful edits exist
   useEffect(() => {
     if (!currentUser?.email || isRemoteUpdateRef.current || editingReportId) {
       return;
     }
-    if (!isInitializedRef.current) return;
+    if (!isInitializedRef.current || !isCloudReconciledRef.current) return;
+    if (!hasLocalEditsSinceMountRef.current || !hasMeaningfulDraftContent(latestDraftRef.current)) {
+      return;
+    }
     const email = currentUser.email.trim().toLowerCase();
     saveActiveDraft(
       {
@@ -702,19 +798,26 @@ export default function App() {
           fetchDraftFromFirestore(email).catch(() => null),
           fetchServerActiveDraft(email).catch(() => null),
         ]);
+        const fsMeaningful = firestoreDraft && hasMeaningfulDraftContent(firestoreDraft);
+        const srvMeaningful = serverDraft && hasMeaningfulDraftContent(serverDraft);
         const remoteDraft =
-          firestoreDraft && serverDraft
+          fsMeaningful && srvMeaningful
             ? new Date(firestoreDraft.updatedAt || 0).getTime() >= new Date(serverDraft.updatedAt || 0).getTime()
               ? firestoreDraft
               : serverDraft
-            : firestoreDraft || serverDraft;
+            : fsMeaningful
+              ? firestoreDraft
+              : srvMeaningful
+                ? serverDraft
+                : firestoreDraft || serverDraft;
 
         if (remoteDraft && !editingReportIdRef.current) {
           if (remoteDraft.senderClientId && remoteDraft.senderClientId === getClientDeviceId()) {
             return;
           }
           const remoteTs = new Date(remoteDraft.updatedAt || 0).getTime();
-          if (remoteTs > lastLocalEditTsRef.current) {
+          const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
+          if ((localIsEmpty && hasMeaningfulDraftContent(remoteDraft)) || remoteTs > lastLocalEditTsRef.current) {
             applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
             setSyncMessage('Live Mobile/PC Synced');
             if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
@@ -914,19 +1017,42 @@ export default function App() {
         setSavedAudits(refreshedAudits);
       }
       if (currentUser?.email && isAuditorAdmin(currentUser.email)) {
-        fetchAllActiveDraftsForAdmin(currentUser.email)
-          .then((list) => setAdminLiveDrafts(list))
-          .catch(() => {});
+        Promise.all([
+          fetchAllActiveDraftsForAdmin(currentUser.email).catch(() => []),
+          fetchAdminServerActiveDrafts(currentUser.email).catch(() => []),
+        ]).then(([fsList, srvList]) => {
+          const map = new Map<string, any>();
+          [...fsList, ...srvList].forEach((d) => {
+            if (!d || d.clearedAt || (!d.factoryInfo && !d.sections)) return;
+            const key = (d.ownerEmail || d.id || '').trim().toLowerCase();
+            if (!key) return;
+            const prev = map.get(key);
+            if (!prev || new Date(d.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
+              map.set(key, d);
+            }
+          });
+          setAdminLiveDrafts(
+            Array.from(map.values()).sort(
+              (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+            )
+          );
+        });
       }
 
+      const fsMeaningful = firestoreDraft && hasMeaningfulDraftContent(firestoreDraft);
+      const srvMeaningful = serverDraft && hasMeaningfulDraftContent(serverDraft);
       const remoteDraft =
-        firestoreDraft && serverDraft
+        fsMeaningful && srvMeaningful
           ? new Date(firestoreDraft.updatedAt || 0).getTime() >= new Date(serverDraft.updatedAt || 0).getTime()
             ? firestoreDraft
             : serverDraft
-          : firestoreDraft || serverDraft;
+          : fsMeaningful
+            ? firestoreDraft
+            : srvMeaningful
+              ? serverDraft
+              : firestoreDraft || serverDraft;
 
-      if (remoteDraft && !editingReportIdRef.current) {
+      if (remoteDraft && !editingReportIdRef.current && hasMeaningfulDraftContent(remoteDraft)) {
         applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
         setSyncMessage('Cloud Data & Photos Synced');
       } else {
@@ -1363,13 +1489,39 @@ export default function App() {
   };
 
   const handleInspectLiveDraft = async (draft: any, targetTab: 'report' | 'audit' = 'report') => {
+    const ownerEmail = (draft?.ownerEmail || '').trim().toLowerCase();
+    const myEmail = (currentUser?.email || '').trim().toLowerCase();
+
+    // If a regular auditor (or Admin opening their own draft) clicks Resume/View on their own ongoing audit,
+    // keep them in their live editable workspace so edits continue syncing cleanly between Mobile and PC!
+    if (!isAuditorAdmin(myEmail) || (ownerEmail && ownerEmail === myEmail)) {
+      const hydrated = await hydratePayloadPhotos(draft);
+      const draftSections = normalizeAuditSections(hydrated.sections || sections || DEFAULT_AUDIT_SECTIONS);
+      const draftFactory = {
+        ...DEFAULT_FACTORY_DATA,
+        ...(hydrated.factoryInfo || factoryInfo || {}),
+      };
+      isRemoteUpdateRef.current = true;
+      setInspectingDraftEmail(null);
+      setEditingReportId(null);
+      setCurrentReport(null);
+      setCustomExecutiveSummary(null);
+      setFactoryInfo(draftFactory);
+      setSections(draftSections);
+      setCurrentTab(targetTab);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setTimeout(() => {
+        isRemoteUpdateRef.current = false;
+      }, 200);
+      return;
+    }
+
     const hydrated = await hydratePayloadPhotos(draft);
     const draftSections = normalizeAuditSections(hydrated.sections || DEFAULT_AUDIT_SECTIONS);
     const draftFactory = {
       ...DEFAULT_FACTORY_DATA,
       ...(hydrated.factoryInfo || {}),
     };
-    const ownerEmail = (hydrated.ownerEmail || '').trim().toLowerCase();
     const syntheticId = `LIVE-${(ownerEmail || 'AUDITOR').replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`;
     const liveReport = calculateAuditReport(draftFactory, draftSections, syntheticId, hydrated.updatedAt);
     liveReport.auditorEmail = ownerEmail;
@@ -1750,7 +1902,23 @@ export default function App() {
         {currentTab === 'saved-audits' && (
           <SavedAuditsView
             audits={savedAudits}
-            liveDrafts={adminLiveDrafts}
+            liveDrafts={
+              isAuditorAdmin(currentUser.email)
+                ? adminLiveDrafts
+                : hasMeaningfulDraftContent({ factoryInfo, sections })
+                  ? [
+                      {
+                        id: `own_live_${currentUser.email.toLowerCase()}`,
+                        ownerEmail: currentUser.email.toLowerCase(),
+                        factoryInfo,
+                        sections,
+                        updatedAt: lastLocalEditTsRef.current
+                          ? new Date(lastLocalEditTsRef.current).toISOString()
+                          : new Date().toISOString(),
+                      },
+                    ]
+                  : []
+            }
             onLoadAudit={handleLoadAudit}
             onEditAudit={handleEditAudit}
             onOpenCap={handleOpenCapForAudit}
