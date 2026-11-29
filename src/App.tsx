@@ -135,11 +135,7 @@ export default function App() {
   const [factoryInfo, setFactoryInfo] = useState<FactoryInfo>(() => {
     const user = getCurrentUser();
     const draft = loadActiveDraft(user?.email);
-    if (
-      draft?.factoryInfo &&
-      draft.factoryInfo.name !== 'Northern Fashions Ltd.' &&
-      draft.factoryInfo.name !== 'Apex Textile Mills Ltd.'
-    ) {
+    if (draft?.factoryInfo) {
       return {
         ...DEFAULT_FACTORY_DATA,
         ...draft.factoryInfo,
@@ -167,12 +163,7 @@ export default function App() {
   const [sections, setSections] = useState<AuditSection[]>(() => {
     const user = getCurrentUser();
     const draft = loadActiveDraft(user?.email);
-    if (
-      draft?.sections &&
-      Array.isArray(draft.sections) &&
-      draft?.factoryInfo?.name !== 'Northern Fashions Ltd.' &&
-      draft?.factoryInfo?.name !== 'Apex Textile Mills Ltd.'
-    ) {
+    if (draft?.sections && Array.isArray(draft.sections)) {
       return normalizeAuditSections(draft.sections);
     }
     return DEFAULT_AUDIT_SECTIONS;
@@ -228,6 +219,7 @@ export default function App() {
   const editingReportIdRef = useRef<string | null>(null);
   editingReportIdRef.current = editingReportId;
   const lastLocalEditTsRef = useRef<number>(0);
+  const lastLocalTypingAtRef = useRef<number>(0);
   const lastWakeFetchTsRef = useRef<number>(0);
 
   // Refs holding latest state so mobile minimize / visibilitychange flush always saves fresh data & photos
@@ -267,7 +259,9 @@ export default function App() {
   };
 
   const handleLocalFactoryChange = (updated: FactoryInfo) => {
-    lastLocalEditTsRef.current = Date.now();
+    const now = Date.now();
+    lastLocalEditTsRef.current = now;
+    lastLocalTypingAtRef.current = now;
     hasLocalEditsSinceMountRef.current = true;
     hasUnsyncedCloudChangesRef.current = true;
     latestDraftRef.current = {
@@ -278,7 +272,9 @@ export default function App() {
   };
 
   const handleLocalSectionsChange = (updated: AuditSection[]) => {
-    lastLocalEditTsRef.current = Date.now();
+    const now = Date.now();
+    lastLocalEditTsRef.current = now;
+    lastLocalTypingAtRef.current = now;
     hasLocalEditsSinceMountRef.current = true;
     hasUnsyncedCloudChangesRef.current = true;
     latestDraftRef.current = {
@@ -479,10 +475,6 @@ export default function App() {
     isInitializedRef.current = false;
     isCloudReconciledRef.current = false;
 
-    const isDemoFactory = (d: any) =>
-      d?.factoryInfo?.name === 'Northern Fashions Ltd.' ||
-      d?.factoryInfo?.name === 'Apex Textile Mills Ltd.';
-
     const localDbPromise = loadActiveDraftAsync(normalizedEmail).catch(() => null);
 
     // Phase 1: Instant IndexedDB hydration
@@ -491,7 +483,6 @@ export default function App() {
       if (
         localDbDraft &&
         (localDbDraft.factoryInfo || localDbDraft.sections) &&
-        !isDemoFactory(localDbDraft) &&
         (!localDbDraft.ownerEmail || localDbDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) &&
         !editingReportIdRef.current &&
         !hasLocalEditsSinceMountRef.current
@@ -516,13 +507,12 @@ export default function App() {
         const localDbValid =
           localDbDraft &&
           (localDbDraft.factoryInfo || localDbDraft.sections) &&
-          !isDemoFactory(localDbDraft) &&
           (!localDbDraft.ownerEmail || localDbDraft.ownerEmail.trim().toLowerCase() === normalizedEmail);
         const localHasContent = localDbValid && hasMeaningfulDraftContent(localDbDraft);
         const localDbTs = localDbValid ? new Date(localDbDraft.updatedAt || 0).getTime() : 0;
 
         const cloudCandidates: Array<{ source: string; draft: any; ts: number; hasContent: boolean }> = [];
-        if (firestoreDraft && (firestoreDraft.factoryInfo || firestoreDraft.sections) && !isDemoFactory(firestoreDraft)) {
+        if (firestoreDraft && (firestoreDraft.factoryInfo || firestoreDraft.sections)) {
           if (!firestoreDraft.ownerEmail || firestoreDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
             cloudCandidates.push({
               source: 'firestore',
@@ -532,7 +522,7 @@ export default function App() {
             });
           }
         }
-        if (serverDraft && (serverDraft.factoryInfo || serverDraft.sections) && !isDemoFactory(serverDraft)) {
+        if (serverDraft && (serverDraft.factoryInfo || serverDraft.sections)) {
           if (!serverDraft.ownerEmail || serverDraft.ownerEmail.trim().toLowerCase() === normalizedEmail) {
             cloudCandidates.push({
               source: 'server',
@@ -612,10 +602,14 @@ export default function App() {
         }
         const remoteTs = new Date(remoteDraft.updatedAt || 0).getTime();
         const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
-        if (!localIsEmpty && remoteTs <= lastLocalEditTsRef.current) {
+        const isRealtimeEvent = Boolean(remoteDraft?._isRealtimeEvent);
+        const isActivelyTypingHere =
+          lastLocalTypingAtRef.current > 0 && Date.now() - lastLocalTypingAtRef.current < 1200;
+
+        if (isActivelyTypingHere) {
           return;
         }
-        if (hasLocalEditsSinceMountRef.current && Date.now() - lastLocalEditTsRef.current < 1500) {
+        if (!isRealtimeEvent && !localIsEmpty && remoteTs <= lastLocalEditTsRef.current) {
           return;
         }
 
@@ -659,13 +653,15 @@ export default function App() {
         const remoteTs = new Date(remoteDraft?.updatedAt || remoteDraft?.clearedAt || 0).getTime();
         const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
         const remoteHasContent = hasMeaningfulDraftContent(remoteDraft);
+        const isRealtimeEvent = Boolean(remoteDraft?._isRealtimeEvent);
+        const isActivelyTypingHere =
+          lastLocalTypingAtRef.current > 0 && Date.now() - lastLocalTypingAtRef.current < 1200;
 
-        // Never overwrite local edits that are newer or made within the active typing window (1.5s)
-        // Exception: if local workspace is untouched & blank while remote has real audit data, always sync it in
-        if (!(localIsEmpty && remoteHasContent) && remoteTs <= lastLocalEditTsRef.current) {
+        if (isActivelyTypingHere) {
           return;
         }
-        if (hasLocalEditsSinceMountRef.current && Date.now() - lastLocalEditTsRef.current < 1500) {
+        // Apply immediately on live remote events or when local workspace is empty; otherwise respect newer timestamp
+        if (!isRealtimeEvent && !(localIsEmpty && remoteHasContent) && remoteTs <= lastLocalEditTsRef.current) {
           return;
         }
 

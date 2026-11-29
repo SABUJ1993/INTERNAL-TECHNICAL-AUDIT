@@ -552,11 +552,7 @@ export async function fetchAllAudits(requesterEmail?: string): Promise<AuditRepo
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
     if (raw) {
       const list: AuditReportData[] = JSON.parse(raw);
-      localAudits = list.filter(
-        (a) =>
-          a.factoryInfo?.name !== 'Northern Fashions Ltd.' &&
-          a.factoryInfo?.name !== 'Apex Textile Mills Ltd.'
-      );
+      localAudits = Array.isArray(list) ? list : [];
     }
   } catch (e) {
     console.warn('Error reading local audits', e);
@@ -1104,13 +1100,6 @@ export function loadActiveDraft(userEmail?: string | null): any | null {
     if (parsed?.ownerEmail && parsed.ownerEmail.trim().toLowerCase() !== effectiveEmail) {
       return null;
     }
-    if (
-      parsed?.factoryInfo?.name === 'Northern Fashions Ltd.' ||
-      parsed?.factoryInfo?.name === 'Apex Textile Mills Ltd.'
-    ) {
-      localStorage.removeItem(storageKey);
-      return null;
-    }
     return parsed;
   } catch {
     return null;
@@ -1225,7 +1214,7 @@ export function subscribeToLiveDraftStream(
           }
 
           if (draft && (draft.factoryInfo || draft.sections)) {
-            onRemoteUpdate(draft);
+            onRemoteUpdate({ ...draft, _isRealtimeEvent: true });
           }
         } catch (err) {
           console.warn('Error parsing live draft update', err);

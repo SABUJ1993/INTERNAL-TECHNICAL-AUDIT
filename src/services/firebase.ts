@@ -823,11 +823,14 @@ export function subscribeToFirestoreDraft(
   const docId = getDraftDocId(normalizedTargetEmail);
   const path = `${DRAFT_COLLECTION}/${docId}`;
   let latestSnapshotSeq = 0;
+  let isFirstSnapshot = true;
   try {
     const docRef = doc(db, DRAFT_COLLECTION, docId);
     return onSnapshot(
       docRef,
       async (snapshot) => {
+        const wasFirst = isFirstSnapshot;
+        isFirstSnapshot = false;
         if (!snapshot.exists()) return;
         const data = snapshot.data();
         if (!data) return;
@@ -843,6 +846,7 @@ export function subscribeToFirestoreDraft(
         }
 
         const seq = ++latestSnapshotSeq;
+        const isRealtimeEvent = !wasFirst && !snapshot.metadata?.fromCache;
 
         if (data.clearedAt && !data.factoryInfo && !data.sections) {
           onUpdate({
@@ -850,6 +854,7 @@ export function subscribeToFirestoreDraft(
             updatedAt: data.updatedAt,
             ownerEmail: normalizedTargetEmail,
             senderClientId: data.senderClientId,
+            _isRealtimeEvent: isRealtimeEvent,
           });
           return;
         }
@@ -857,7 +862,10 @@ export function subscribeToFirestoreDraft(
         if (data.factoryInfo || data.sections) {
           const hydrated = await hydratePayloadPhotos(data);
           if (seq !== latestSnapshotSeq) return;
-          onUpdate(hydrated);
+          onUpdate({
+            ...hydrated,
+            _isRealtimeEvent: isRealtimeEvent,
+          });
         }
       },
       (error) => {

@@ -88,17 +88,17 @@ export const Header: React.FC<Props> = ({
 
   return (
     <header className="sticky top-0 z-40 bg-gradient-to-r from-blue-800 via-blue-700 to-indigo-800 border-b border-blue-900 text-white shadow-md pt-[max(env(safe-area-inset-top),4px)]">
-      {/* Top Tier Container: Full responsive width with max-w-[1720px] on desktop */}
-      <div className="max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 py-2 sm:py-2.5 flex items-center justify-between gap-1.5 sm:gap-3">
+      {/* Top Tier Container */}
+      <div className="max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-3">
         {/* Brand: Internal Technical Audit with App Icon */}
-        <div className="flex items-center gap-2 shrink min-w-0">
+        <div className="flex items-center gap-2 flex-1 min-w-0">
           <img
             src={`${import.meta.env.BASE_URL}app-icon.png`}
             alt="App Icon"
             className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover shadow-sm border border-blue-300/40 bg-white shrink-0"
           />
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="font-extrabold text-xs sm:text-base tracking-tight text-white truncate drop-shadow-xs">
+            <span className="font-extrabold text-[13px] sm:text-base tracking-tight text-white truncate drop-shadow-xs">
               Internal Technical Audit
             </span>
             <span className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] uppercase font-bold rounded bg-blue-950/50 text-blue-100 border border-blue-400/40 shrink-0">
@@ -106,8 +106,8 @@ export const Header: React.FC<Props> = ({
             </span>
           </div>
 
-          {/* Compact Mobile Score & Live indicator */}
-          <div className="flex md:hidden items-center gap-1 shrink-0 ml-1">
+          {/* Compact Mobile/Tablet Score & Live indicator */}
+          <div className="flex lg:hidden items-center gap-1.5 shrink-0 ml-1">
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeBg}`}>
               {currentPercentage}%
             </span>
@@ -120,8 +120,8 @@ export const Header: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Live Score, Checkpoints & Cloud Sync Status - Visible on Tablet/Desktop */}
-        <div className="hidden lg:flex items-center gap-3 bg-blue-950/45 px-3 py-1.5 rounded-xl border border-blue-400/25 text-xs backdrop-blur-xs">
+        {/* Live Score, Checkpoints & Cloud Sync Status - Visible on Desktop */}
+        <div className="hidden lg:flex items-center gap-3 bg-blue-950/45 px-3 py-1.5 rounded-xl border border-blue-400/25 text-xs backdrop-blur-xs shrink-0">
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] text-blue-200 uppercase font-semibold">Score:</span>
             <span className={scoreColorText}>{currentPercentage}%</span>
@@ -176,30 +176,31 @@ export const Header: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Right Actions: Signed-In User Identity (Name, Email, Role) + Share + Logout */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 pr-1">
+        {/* Right Actions: Signed-In User Identity (sm+) + Sync (mobile) + Share + Logout */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {updateAvailable && onApplyUpdate && (
             <button
               type="button"
               onClick={onApplyUpdate}
               title="New update available! Click to refresh."
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-400 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 text-slate-950 text-[11px] font-extrabold shadow-xs animate-pulse cursor-pointer shrink-0"
+              className="flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-400 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 text-slate-950 text-[10px] sm:text-[11px] font-extrabold shadow-xs animate-pulse cursor-pointer shrink-0"
             >
-              <span>Update Available</span>
+              <span>Update</span>
+              <span className="hidden sm:inline">Available</span>
             </button>
           )}
 
-          {/* Signed-in User Profile & Role Badge (Admin vs Auditor) */}
+          {/* Desktop/Tablet User Profile & Role Badge (Admin vs Auditor) */}
           {user && (
             <div
-              className="flex items-center gap-2 px-2 py-1 sm:px-3 sm:py-1 rounded-xl bg-blue-950/60 border border-blue-400/40 shadow-xs max-w-[230px] sm:max-w-[360px]"
+              className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-xl bg-blue-950/60 border border-blue-400/40 shadow-xs max-w-[360px]"
               title={`${user.name} (${user.email}) — ${isAdmin ? 'Admin' : 'Auditor'}`}
             >
               <div className="flex flex-col items-end leading-tight min-w-0">
-                <span className="text-[10px] sm:text-[11px] font-extrabold text-white truncate max-w-[130px] sm:max-w-[230px]">
+                <span className="text-[11px] font-extrabold text-white truncate max-w-[230px]">
                   {user.name || user.email?.split('@')[0]}
                 </span>
-                <span className="text-[9px] sm:text-[10px] text-blue-200 font-mono truncate max-w-[130px] sm:max-w-[230px]">
+                <span className="text-[10px] text-blue-200 font-mono truncate max-w-[230px]">
                   {user.email}
                 </span>
               </div>
@@ -221,6 +222,18 @@ export const Header: React.FC<Props> = ({
             </div>
           )}
 
+          {/* Mobile quick manual cloud sync trigger */}
+          {onManualSync && (
+            <button
+              type="button"
+              onClick={onManualSync}
+              title="Sync Now from Cloud"
+              className="flex lg:hidden p-1.5 rounded-lg bg-blue-900/60 hover:bg-blue-600 text-blue-100 hover:text-white border border-blue-400/30 transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           {onOpenShareModal && (
             <button
               onClick={onOpenShareModal}
@@ -236,7 +249,7 @@ export const Header: React.FC<Props> = ({
               type="button"
               onClick={onLogout}
               title="Log Out of Auditor Account"
-              className="flex items-center gap-1 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-rose-500/90 hover:bg-rose-600 border border-rose-300/40 text-white transition-all text-xs font-bold cursor-pointer shrink-0 shadow-xs"
+              className="flex items-center gap-1 px-2 py-1.5 sm:px-3 rounded-lg bg-rose-500/90 hover:bg-rose-600 border border-rose-300/40 text-white transition-all text-xs font-bold cursor-pointer shrink-0 shadow-xs"
             >
               <LogOut className="w-3.5 h-3.5 text-white shrink-0" />
               <span className="hidden sm:inline">Logout</span>
@@ -245,31 +258,65 @@ export const Header: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Mobile-Only Non-Overlapping Identity & Sync Row */}
+      {user && (
+        <div className="flex sm:hidden items-center justify-between gap-2 px-3 py-1.5 bg-blue-950/65 border-t border-blue-500/25">
+          <div className="flex flex-col leading-tight min-w-0 flex-1">
+            <span className="text-[11px] font-extrabold text-white truncate">
+              {user.name || user.email?.split('@')[0]}
+            </span>
+            <span className="text-[10px] text-blue-200 font-mono truncate">
+              {user.email}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[10px] text-emerald-200 font-semibold truncate max-w-[100px]">
+              {syncMessage || (isSaved ? 'Live Synced' : 'Syncing...')}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wide shrink-0 ${
+                isAdmin
+                  ? 'bg-amber-400 text-slate-950 border border-amber-200'
+                  : 'bg-cyan-400/95 text-slate-950 border border-cyan-200'
+              }`}
+            >
+              {isAdmin ? (
+                <ShieldCheck className="w-3 h-3 shrink-0" />
+              ) : (
+                <UserCheck className="w-3 h-3 shrink-0" />
+              )}
+              <span>{isAdmin ? 'Admin' : 'Auditor'}</span>
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Main Tab Bar Navigation: Royal Blue sub-bar with crisp active white pills + Submit Audit at far right */}
       <div className="bg-blue-900/90 border-t border-blue-500/30 px-3 sm:px-6 lg:px-8 xl:px-10">
         <div className="max-w-[1720px] mx-auto flex items-center justify-between gap-2 py-2 text-xs">
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar min-w-0 flex-1 pr-2 border-r border-blue-400/25 sm:border-r-0 sm:pr-0">
             <button
               onClick={() => onTabChange('pre-audit')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 currentTab === 'pre-audit'
                   ? 'bg-white text-blue-800 shadow-sm'
                   : 'text-blue-100 hover:bg-blue-800/80 hover:text-white'
               }`}
             >
-              <Building2 className="w-4 h-4" />
+              <Building2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span>1. Pre-Audit</span>
             </button>
 
             <button
               onClick={() => onTabChange('audit')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 currentTab === 'audit'
                   ? 'bg-white text-blue-800 shadow-sm'
                   : 'text-blue-100 hover:bg-blue-800/80 hover:text-white'
               }`}
             >
-              <CheckSquare className="w-4 h-4" />
+              <CheckSquare className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span>2. Checkpoints</span>
               <span
                 className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
@@ -282,13 +329,13 @@ export const Header: React.FC<Props> = ({
 
             <button
               onClick={() => onTabChange('report')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 currentTab === 'report'
                   ? 'bg-white text-blue-800 shadow-sm'
                   : 'text-blue-100 hover:bg-blue-800/80 hover:text-white'
               }`}
             >
-              <FileText className="w-4 h-4" />
+              <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span>3. Report &amp; PDF</span>
               {evaluatedCount > 0 && (
                 <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${badgeBg}`}>
@@ -299,13 +346,13 @@ export const Header: React.FC<Props> = ({
 
             <button
               onClick={() => onTabChange('cap')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 currentTab === 'cap'
                   ? 'bg-white text-blue-800 shadow-sm'
                   : 'text-blue-100 hover:bg-blue-800/80 hover:text-white'
               }`}
             >
-              <ClipboardCheck className="w-4 h-4" />
+              <ClipboardCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span>4. CAP</span>
               {totalCapCount > 0 && (
                 <span
@@ -322,13 +369,13 @@ export const Header: React.FC<Props> = ({
 
             <button
               onClick={() => onTabChange('saved-audits')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 currentTab === 'saved-audits'
                   ? 'bg-white text-blue-800 shadow-sm'
                   : 'text-blue-100 hover:bg-blue-800/80 hover:text-white'
               }`}
             >
-              <History className="w-4 h-4 text-emerald-300" />
+              <History className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-300" />
               <span>{isAdmin ? 'Saved Records (Admin)' : 'My Audits & CAP'}</span>
               {isAdmin && liveDraftCount > 0 && (
                 <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-emerald-400 text-slate-950 animate-pulse">
@@ -343,7 +390,7 @@ export const Header: React.FC<Props> = ({
               type="button"
               onClick={onSubmitAudit}
               title="Submit Audit & Generate Final Report"
-              className="px-3 sm:px-4 py-1.5 rounded-lg bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 text-slate-950 font-extrabold text-xs shadow-md shadow-emerald-950/30 flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 border border-emerald-200/80"
+              className="px-2.5 sm:px-4 py-1.5 rounded-lg bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 text-slate-950 font-extrabold text-[11px] sm:text-xs shadow-md shadow-emerald-950/30 flex items-center gap-1 sm:gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 border border-emerald-200/80"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Submit Audit</span>
