@@ -160,7 +160,11 @@ export const Header: React.FC<Props> = ({
                 isLiveConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
               }`}
             />
-            <span className="font-medium text-blue-100 truncate max-w-[160px]">
+            <span
+              className={`font-medium truncate max-w-[160px] ${
+                isLiveConnected ? 'text-blue-100' : 'text-amber-300 font-semibold'
+              }`}
+            >
               {syncMessage || (isSaved ? 'Live Synced' : 'Syncing...')}
             </span>
             {onManualSync && (
@@ -271,7 +275,11 @@ export const Header: React.FC<Props> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="text-[10px] text-emerald-200 font-semibold truncate max-w-[100px]">
+            <span
+              className={`text-[10px] font-semibold truncate max-w-[110px] ${
+                isLiveConnected ? 'text-emerald-200' : 'text-amber-300'
+              }`}
+            >
               {syncMessage || (isSaved ? 'Live Synced' : 'Syncing...')}
             </span>
             <span

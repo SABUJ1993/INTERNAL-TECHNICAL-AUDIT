@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { isBackendServerAvailable } from '../services/api';
 
 export interface UpdateInfo {
   version: string;
@@ -9,7 +8,7 @@ export interface UpdateInfo {
 }
 
 // Built-in bundle baseline version & timestamp
-const CURRENT_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.10.0';
+const CURRENT_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.12.0';
 const CURRENT_APP_BUILD_TIME =
   typeof __APP_BUILD_TIME__ !== 'undefined' ? Number(__APP_BUILD_TIME__) : 1793784180000;
 
@@ -140,40 +139,11 @@ export function useAppUpdate(onBeforeReload?: () => Promise<void> | void) {
     window.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleVisibilityChange);
 
-    // 4. SSE real-time broadcast listener (only when running with Node/Express backend)
-    let eventSource: EventSource | null = null;
-    let cancelled = false;
-
-    const initSseIfAvailable = async () => {
-      try {
-        if (cancelled || !(await isBackendServerAvailable())) return;
-        eventSource = new EventSource('/api/active-draft/stream');
-        eventSource.addEventListener('app_update', (e: MessageEvent) => {
-          try {
-            const payload = JSON.parse(e.data);
-            if (payload?.version) {
-              setNewVersion(payload.version);
-              setUpdateAvailable(true);
-            }
-          } catch {
-            setUpdateAvailable(true);
-          }
-        });
-      } catch {
-        // SSE not supported or static hosting
-      }
-    };
-    initSseIfAvailable();
-
     return () => {
-      cancelled = true;
       clearTimeout(initialTimer);
       clearInterval(interval);
       window.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleVisibilityChange);
-      if (eventSource) {
-        eventSource.close();
-      }
     };
   }, [checkForUpdate]);
 

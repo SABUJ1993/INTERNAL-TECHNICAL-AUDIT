@@ -7,9 +7,10 @@
 import { AuditReportData } from '../types/audit';
 
 const DB_NAME = 'QualiTechAuditDB_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const DRAFT_STORE = 'active_draft_store';
 const AUDITS_STORE = 'saved_audits_store';
+const PHOTO_CACHE_STORE = 'photo_cache_store';
 
 function isIndexedDBAvailable(): boolean {
   return typeof window !== 'undefined' && 'indexedDB' in window;
@@ -37,6 +38,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(AUDITS_STORE)) {
         db.createObjectStore(AUDITS_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(PHOTO_CACHE_STORE)) {
+        db.createObjectStore(PHOTO_CACHE_STORE);
       }
     };
 
@@ -190,5 +194,39 @@ export async function deleteAuditFromIndexedDB(id: string): Promise<void> {
     });
   } catch (err) {
     console.warn('Error deleting audit from IndexedDB:', err);
+  }
+}
+
+export async function getCachedCloudPhotoFromIDB(photoKey: string): Promise<string | null> {
+  if (!isIndexedDBAvailable() || !photoKey) return null;
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(PHOTO_CACHE_STORE)) return null;
+    return new Promise((resolve) => {
+      const tx = db.transaction(PHOTO_CACHE_STORE, 'readonly');
+      const store = tx.objectStore(PHOTO_CACHE_STORE);
+      const req = store.get(photoKey);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCloudPhotoToIDB(photoKey: string, dataUrl: string): Promise<void> {
+  if (!isIndexedDBAvailable() || !photoKey || !dataUrl) return;
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(PHOTO_CACHE_STORE)) return;
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(PHOTO_CACHE_STORE, 'readwrite');
+      const store = tx.objectStore(PHOTO_CACHE_STORE);
+      const req = store.put(dataUrl, photoKey);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    });
+  } catch {
+    // ignore storage cache write error
   }
 }

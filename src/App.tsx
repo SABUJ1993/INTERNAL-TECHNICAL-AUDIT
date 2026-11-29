@@ -24,6 +24,7 @@ import {
   getCurrentUser,
   logoutAuditor,
   fetchAllAudits,
+  fetchLocalAndServerAudits,
   saveAuditReport,
   deleteAuditReport,
   saveActiveDraft,
@@ -43,7 +44,12 @@ import {
   hydratePayloadPhotos,
   saveDraftToIndexedDB,
   clearDraftFromIndexedDB,
-  isFirestoreWritePaused,
+  resetFirestoreWritePause,
+  subscribeToCloudSyncStatus,
+  subscribeToDraftSyncEvents,
+  getCloudSyncStatus,
+  CloudSyncStatus,
+  FIRESTORE_UPGRADE_URL,
   isAuditorAdmin,
   hasMeaningfulDraftContent,
 } from './services/api';
@@ -178,7 +184,11 @@ export default function App() {
   const [activePreviewImage, setActivePreviewImage] = useState<CheckpointEvidence | null>(null);
   const [isSaved, setIsSaved] = useState(true);
   const [isLiveConnected, setIsLiveConnected] = useState(true);
-  const [syncMessage, setSyncMessage] = useState<string>('Live Synced');
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string>(() =>
+    getCloudSyncStatus().state === 'quota-exceeded' ? 'Cloud Quota Full' : 'Live Synced'
+  );
   const [syncingCheckpointId, setSyncingCheckpointId] = useState<string | null>(null);
   const [activeSectionId, setActiveSectionId] = useState<string>(() => {
     const user = getCurrentUser();
@@ -221,6 +231,49 @@ export default function App() {
   const lastLocalEditTsRef = useRef<number>(0);
   const lastLocalTypingAtRef = useRef<number>(0);
   const lastWakeFetchTsRef = useRef<number>(0);
+  const lastFirestoreWakeTsRef = useRef<number>(0);
+
+  const getIdleSyncLabel = (status: CloudSyncStatus = getCloudSyncStatus()): string => {
+    if (status.state === 'quota-exceeded') return 'Cloud Quota Full';
+    if (status.state === 'error') return 'Local Save Only';
+    if (status.state === 'offline') return 'Offline (Local)';
+    return 'Live Synced';
+  };
+
+  const setTransientSyncMessage = (msg: string, durationMs = 2500) => {
+    setSyncMessage(msg);
+    if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+    syncTimeoutRef.current = setTimeout(() => {
+      setSyncMessage(getIdleSyncLabel(getCloudSyncStatus()));
+    }, durationMs);
+  };
+
+  useEffect(() => {
+    const unsubCloud = subscribeToCloudSyncStatus((next) => {
+      setCloudStatus(next);
+      if (next.state === 'quota-exceeded') {
+        setQuotaBannerDismissed(false);
+        setSyncMessage('Cloud Quota Full');
+      } else if (next.state === 'synced') {
+        setSyncMessage('Live Synced');
+      } else if (next.state === 'offline') {
+        setSyncMessage('Offline (Local)');
+      } else if (next.state === 'error') {
+        setSyncMessage('Local Save Only');
+      }
+    });
+    const unsubDraftSync = subscribeToDraftSyncEvents((res) => {
+      if (res.quotaPaused) {
+        setSyncMessage('Cloud Quota Full');
+      } else if (!res.ok && res.error) {
+        setSyncMessage('Saved Locally');
+      }
+    });
+    return () => {
+      unsubCloud();
+      unsubDraftSync();
+    };
+  }, []);
 
   // Refs holding latest state so mobile minimize / visibilitychange flush always saves fresh data & photos
   const latestDraftRef = useRef({
@@ -328,8 +381,10 @@ export default function App() {
       );
     };
 
-    // Initial fast fetch (merges local IndexedDB + server + Firestore)
-    fetchAllAudits(email).then((list) => setSavedAudits((prev) => mergeVisibleAudits(list, prev)));
+    // Fast local + Express hydration (Firestore comes from subscribeToAuditsForUser so we never double-read)
+    fetchLocalAndServerAudits(email).then((list) =>
+      setSavedAudits((prev) => mergeVisibleAudits(list, prev))
+    );
 
     const unsubAudits = subscribeToAuditsForUser(email, (cloudAudits) => {
       setSavedAudits((prev) => mergeVisibleAudits(cloudAudits, prev));
@@ -338,12 +393,13 @@ export default function App() {
     let unsubAdminDrafts = () => {};
     let adminPollTimer: any = null;
     if (adminAccess) {
-      Promise.all([
-        fetchAllActiveDraftsForAdmin(email).catch(() => []),
-        fetchAdminServerActiveDrafts(email).catch(() => []),
-      ]).then(([fsList, srvList]) => {
-        setAdminLiveDrafts(mergeAdminDraftLists(fsList, srvList));
-      });
+      fetchAdminServerActiveDrafts(email)
+        .then((srvList) => {
+          if (srvList.length > 0) {
+            setAdminLiveDrafts((prev) => mergeAdminDraftLists(prev, srvList));
+          }
+        })
+        .catch(() => {});
 
       unsubAdminDrafts = subscribeToAllActiveDraftsForAdmin(email, (drafts) => {
         setAdminLiveDrafts((prev) => mergeAdminDraftLists(prev, drafts));
@@ -357,7 +413,7 @@ export default function App() {
             }
           })
           .catch(() => {});
-      }, 10000);
+      }, 15000);
     } else {
       setAdminLiveDrafts([]);
       setInspectingDraftEmail(null);
@@ -392,11 +448,7 @@ export default function App() {
       setCurrentReport(liveReport);
       setFactoryInfo(nextFactory);
       setSections(nextSections);
-      setSyncMessage(`Live Update from ${liveReport.auditorEmail}`);
-      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-      syncTimeoutRef.current = setTimeout(() => {
-        setSyncMessage('Live Synced');
-      }, 2500);
+      setTransientSyncMessage(`Live Update from ${liveReport.auditorEmail}`, 2500);
       setTimeout(() => {
         isRemoteUpdateRef.current = false;
       }, 400);
@@ -555,11 +607,7 @@ export default function App() {
               isAuthoritative: true,
               persistToIdb: true,
             });
-            setSyncMessage('Synced Mobile/PC Live Draft');
-            if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-            syncTimeoutRef.current = setTimeout(() => {
-              setSyncMessage('Live Synced');
-            }, 2500);
+            setTransientSyncMessage('Synced Mobile/PC Live Draft', 2500);
             return;
           }
         }
@@ -616,11 +664,7 @@ export default function App() {
         applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
 
         const sender = remoteDraft.lastUpdatedBy || 'Mobile Device';
-        setSyncMessage(`Live update from ${sender}`);
-        if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-        syncTimeoutRef.current = setTimeout(() => {
-          setSyncMessage('Live Synced');
-        }, 3000);
+        setTransientSyncMessage(`Live update from ${sender}`, 3000);
       },
       (connected) => {
         setIsLiveConnected(connected);
@@ -697,11 +741,7 @@ export default function App() {
 
         applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
 
-        setSyncMessage('Live Mobile/PC Synced');
-        if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-        syncTimeoutRef.current = setTimeout(() => {
-          setSyncMessage('Live Synced');
-        }, 3000);
+        setTransientSyncMessage('Live Mobile/PC Synced', 3000);
       },
       clientId,
       normalizedEmail
@@ -786,12 +826,16 @@ export default function App() {
     const pullLatestOnWake = async () => {
       if (!isInitializedRef.current || editingReportIdRef.current) return;
       const now = Date.now();
-      if (now - lastWakeFetchTsRef.current < 1500) return;
-      if (hasLocalEditsSinceMountRef.current && now - lastLocalEditTsRef.current < 2000) return;
+      if (now - lastWakeFetchTsRef.current < 4000) return;
+      if (hasLocalEditsSinceMountRef.current && now - lastLocalEditTsRef.current < 2500) return;
       lastWakeFetchTsRef.current = now;
+      const shouldCheckFirestore = now - lastFirestoreWakeTsRef.current >= 60000;
+      if (shouldCheckFirestore) {
+        lastFirestoreWakeTsRef.current = now;
+      }
       try {
         const [firestoreDraft, serverDraft] = await Promise.all([
-          fetchDraftFromFirestore(email).catch(() => null),
+          shouldCheckFirestore ? fetchDraftFromFirestore(email).catch(() => null) : Promise.resolve(null),
           fetchServerActiveDraft(email).catch(() => null),
         ]);
         const fsMeaningful = firestoreDraft && hasMeaningfulDraftContent(firestoreDraft);
@@ -815,11 +859,7 @@ export default function App() {
           const localIsEmpty = !hasLocalEditsSinceMountRef.current && !hasMeaningfulDraftContent(latestDraftRef.current);
           if ((localIsEmpty && hasMeaningfulDraftContent(remoteDraft)) || remoteTs > lastLocalEditTsRef.current) {
             applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
-            setSyncMessage('Live Mobile/PC Synced');
-            if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-            syncTimeoutRef.current = setTimeout(() => {
-              setSyncMessage('Live Synced');
-            }, 2500);
+            setTransientSyncMessage('Live Mobile/PC Synced', 2500);
           }
         }
       } catch {
@@ -861,6 +901,7 @@ export default function App() {
     setSyncMessage('Saving Draft & Syncing Live...');
     if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
 
+    let resultMsg = getIdleSyncLabel();
     try {
       const ownerEmail = currentUser?.email?.trim().toLowerCase() || '';
       if (!editingReportIdRef.current) {
@@ -876,13 +917,11 @@ export default function App() {
         );
         hasUnsyncedCloudChangesRef.current = false;
         setIsSaved(true);
-        setSyncMessage(
-          res.ok
-            ? 'Draft Saved & Live Synced'
-            : res.quotaPaused
-              ? 'Saved Locally (Cloud Quota Paused)'
-              : 'Saved Locally (Cloud Sync Queued)'
-        );
+        resultMsg = res.ok
+          ? 'Draft Saved & Live Synced'
+          : res.quotaPaused
+            ? 'Cloud Quota Full (Local Saved)'
+            : 'Saved Locally (Cloud Pending)';
       } else if (!editingReportIdRef.current.startsWith('LIVE-')) {
         const recalculated = calculateAuditReport(
           latestDraftRef.current.factoryInfo,
@@ -899,14 +938,13 @@ export default function App() {
           capUpdatedAt: currentReport?.capUpdatedAt,
           dismissedCapIds: currentReport?.dismissedCapIds,
         });
+        resultMsg = getIdleSyncLabel();
       }
     } catch {
-      setSyncMessage('Saved Locally');
+      resultMsg = 'Saved Locally';
     } finally {
       setSyncingCheckpointId(null);
-      syncTimeoutRef.current = setTimeout(() => {
-        setSyncMessage('Live Synced');
-      }, 3000);
+      setTransientSyncMessage(resultMsg, 3000);
     }
   };
 
@@ -996,13 +1034,13 @@ export default function App() {
         ownerEmail
       );
     }
-    setSyncMessage(`Photo ${action === 'copy' ? 'Copied' : 'Transferred'}`);
-    setTimeout(() => setSyncMessage('Live Synced'), 2500);
+    setTransientSyncMessage(`Photo ${action === 'copy' ? 'Copied' : 'Transferred'}`, 2500);
   };
 
   const handleManualSync = async () => {
     setSyncMessage('Checking cloud updates...');
     try {
+      await resetFirestoreWritePause();
       const [firestoreDraft, serverDraft, refreshedAudits] = await Promise.all([
         currentUser?.email ? fetchDraftFromFirestore(currentUser.email).catch(() => null) : Promise.resolve(null),
         currentUser?.email ? fetchServerActiveDraft(currentUser.email).catch(() => null) : Promise.resolve(null),
@@ -1048,16 +1086,28 @@ export default function App() {
               ? serverDraft
               : firestoreDraft || serverDraft;
 
+      const latestCloudState = getCloudSyncStatus();
       if (remoteDraft && !editingReportIdRef.current && hasMeaningfulDraftContent(remoteDraft)) {
         applyAuthoritativeDraft(remoteDraft, { isAuthoritative: true, persistToIdb: true });
-        setSyncMessage('Cloud Data & Photos Synced');
+        setTransientSyncMessage('Cloud Data & Photos Synced', 2500);
+      } else if (hasMeaningfulDraftContent(latestDraftRef.current) && currentUser?.email && !editingReportIdRef.current) {
+        // Push local changes to cloud if this device has data and cloud had none
+        const pushRes = await saveActiveDraftImmediate(latestDraftRef.current, currentUser.email);
+        if (pushRes.quotaPaused || getCloudSyncStatus().state === 'quota-exceeded') {
+          setTransientSyncMessage('Cloud Quota Full (Local Saved)', 3000);
+        } else if (pushRes.ok) {
+          setTransientSyncMessage('Draft Synced to Cloud', 2500);
+        } else {
+          setTransientSyncMessage(getIdleSyncLabel(getCloudSyncStatus()), 2500);
+        }
+      } else if (latestCloudState.state === 'quota-exceeded') {
+        setTransientSyncMessage('Cloud Quota Full (Local Only)', 3000);
       } else {
-        setSyncMessage('Cloud is up to date');
+        setTransientSyncMessage('Cloud is up to date', 2500);
       }
     } catch {
-      setSyncMessage('Sync check completed');
+      setTransientSyncMessage(getIdleSyncLabel(getCloudSyncStatus()), 2500);
     }
-    setTimeout(() => setSyncMessage('Live Synced'), 2500);
   };
 
   // Live Score & Completion calculations
@@ -1214,6 +1264,7 @@ export default function App() {
     setSyncMessage('Saving Draft...');
     if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
 
+    let draftSaveMsg = getIdleSyncLabel();
     try {
       if (!editingReportIdRef.current) {
         const res = await saveActiveDraftImmediate(
@@ -1228,20 +1279,17 @@ export default function App() {
         );
         hasUnsyncedCloudChangesRef.current = false;
         setIsSaved(true);
-        setSyncMessage(
-          res.ok
-            ? 'Draft Saved & Live Synced'
-            : res.quotaPaused
-              ? 'Saved Locally (Cloud Quota Paused)'
-              : 'Draft Saved Locally'
-        );
+        draftSaveMsg = res.ok
+          ? 'Draft Saved & Live Synced'
+          : res.quotaPaused
+            ? 'Cloud Quota Full (Local Saved)'
+            : 'Draft Saved Locally';
       } else if (!editingReportIdRef.current.startsWith('LIVE-')) {
         await handleSaveReportDirect(activeReportData);
+        draftSaveMsg = getIdleSyncLabel();
       }
     } finally {
-      syncTimeoutRef.current = setTimeout(() => {
-        setSyncMessage('Live Synced');
-      }, 2500);
+      setTransientSyncMessage(draftSaveMsg, 2500);
     }
   };
 
@@ -1314,8 +1362,7 @@ export default function App() {
       }
       return [saved, ...prev];
     });
-    setSyncMessage('Report Updated & Synced');
-    setTimeout(() => setSyncMessage('Live Synced'), 2500);
+    setTransientSyncMessage('Report Updated & Saved', 2500);
   };
 
   const handleUpdateReportFields = async (updatedReport: AuditReportData) => {
@@ -1634,8 +1681,7 @@ export default function App() {
     setTimeout(() => {
       isRemoteUpdateRef.current = false;
     }, 350);
-    setSyncMessage('New Audit Initialized');
-    setTimeout(() => setSyncMessage('Live Synced'), 2000);
+    setTransientSyncMessage('New Audit Initialized', 2000);
   };
 
   const handleClearAllData = async () => {
@@ -1696,8 +1742,7 @@ export default function App() {
     setTimeout(() => {
       isRemoteUpdateRef.current = false;
     }, 350);
-    setSyncMessage('All Data Cleared & Reset');
-    setTimeout(() => setSyncMessage('Live Synced'), 2500);
+    setTransientSyncMessage('All Data Cleared & Reset', 2500);
   };
 
   // If not authenticated, render Login Screen with Update Toast
@@ -1763,9 +1808,14 @@ export default function App() {
         ownerEmail
       );
     }
-    setSyncMessage('Photo Deleted');
-    setTimeout(() => setSyncMessage('Live Synced'), 2500);
+    setTransientSyncMessage('Photo Deleted', 2500);
   };
+
+  const effectiveLiveConnected =
+    cloudStatus.state !== 'quota-exceeded' &&
+    cloudStatus.state !== 'error' &&
+    cloudStatus.state !== 'offline' &&
+    isLiveConnected;
 
   return (
     <DeviceSimulatorWrapper viewMode={viewMode} onViewModeChange={setViewMode}>
@@ -1786,7 +1836,7 @@ export default function App() {
         sections={sections}
         activeSectionId={activeSectionId}
         onSelectSection={setActiveSectionId}
-        isLiveConnected={isLiveConnected}
+        isLiveConnected={effectiveLiveConnected}
         syncMessage={syncMessage}
         onManualSync={handleManualSync}
         updateAvailable={updateAvailable}
@@ -1796,6 +1846,45 @@ export default function App() {
         liveDraftCount={adminLiveDrafts.length}
         onSubmitAudit={handleSubmitAndGenerateReport}
       />
+
+      {/* Cloud Quota / Offline Truthful Notice Banner */}
+      {cloudStatus.state === 'quota-exceeded' && !quotaBannerDismissed && (
+        <div className="bg-amber-50 border-b border-amber-200 px-3 sm:px-6 lg:px-8 xl:px-10 py-2.5 text-xs text-amber-950">
+          <div className="max-w-[1720px] mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start sm:items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-amber-500 mt-1 sm:mt-0 shrink-0" />
+              <p className="leading-snug font-medium">
+                <strong>Daily Cloud Database Limit Reached:</strong> Data &amp; photos are safely saved on this device. Cross-device cloud sync resumes automatically after Midnight PST (2:00 PM BD) or after upgrading your Firestore plan.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={FIRESTORE_UPGRADE_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors whitespace-nowrap"
+              >
+                Upgrade Plan
+              </a>
+              <button
+                type="button"
+                onClick={handleManualSync}
+                className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold cursor-pointer transition-colors whitespace-nowrap"
+              >
+                Retry Sync
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotaBannerDismissed(true)}
+                className="px-2 py-1 rounded-lg text-amber-700 hover:bg-amber-100 font-bold cursor-pointer"
+                title="Dismiss notice"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Tab Content */}
       <main className="flex-1 w-full max-w-[1720px] mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 py-4 sm:py-6">

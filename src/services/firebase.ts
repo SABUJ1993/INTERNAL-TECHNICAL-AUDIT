@@ -2,9 +2,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
   initializeFirestore,
-  disableNetwork,
   enableNetwork,
-  terminate,
   doc,
   setDoc,
   getDoc,
@@ -12,11 +10,15 @@ import {
   deleteDoc,
   collection,
   getDocs,
+  query,
+  where,
   onSnapshot,
   Unsubscribe,
 } from 'firebase/firestore';
 import { getStorage, ref, uploadString, getDownloadURL } from 'firebase/storage';
-import { AuditReportData, CheckpointEvidence } from '../types/audit';
+import { AuditReportData, AuditSection, CheckpointEvidence } from '../types/audit';
+import { DEFAULT_AUDIT_SECTIONS } from '../data/defaultCheckpoints';
+import { getCachedCloudPhotoFromIDB, saveCloudPhotoToIDB } from './storageDb';
 import appletConfig from '../../firebase-applet-config.json';
 
 export const firebaseConfig = {
@@ -96,18 +98,219 @@ export function sanitizeForFirestore<T>(value: T): T {
   return cleanObj as T;
 }
 
-// Startup connection check
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export type CloudSyncState = 'synced' | 'syncing' | 'quota-exceeded' | 'error' | 'offline';
+
+export interface CloudSyncStatus {
+  state: CloudSyncState;
+  message: string;
+  updatedAt: number;
+  quotaExhaustedUntil?: number;
+}
+
+const cloudStatusListeners = new Set<(status: CloudSyncStatus) => void>();
+let currentCloudStatus: CloudSyncStatus = {
+  state: 'synced',
+  message: 'Live Synced',
+  updatedAt: Date.now(),
+};
+
+export function getCloudSyncStatus(): CloudSyncStatus {
+  return currentCloudStatus;
+}
+
+export function reportCloudSyncState(
+  state: CloudSyncState,
+  message?: string,
+  quotaExhaustedUntil?: number
+): void {
+  const defaultMsg =
+    state === 'quota-exceeded'
+      ? 'Cloud Quota Exceeded (Local Save)'
+      : state === 'error'
+        ? 'Cloud Sync Error (Local Save)'
+        : state === 'offline'
+          ? 'Offline (Local Save)'
+          : state === 'syncing'
+            ? 'Syncing Cloud...'
+            : 'Live Synced';
+  currentCloudStatus = {
+    state,
+    message: message || defaultMsg,
+    updatedAt: Date.now(),
+    quotaExhaustedUntil: quotaExhaustedUntil ?? currentCloudStatus.quotaExhaustedUntil,
+  };
+  cloudStatusListeners.forEach((cb) => {
+    try {
+      cb(currentCloudStatus);
+    } catch {}
+  });
+}
+
+export function subscribeToCloudSyncStatus(cb: (status: CloudSyncStatus) => void): () => void {
+  cloudStatusListeners.add(cb);
+  try {
+    cb(currentCloudStatus);
+  } catch {}
+  return () => {
+    cloudStatusListeners.delete(cb);
+  };
+}
+
+const WRITE_PAUSE_STORAGE_KEY = 'ita_firestore_write_pause_until_v3';
+
+function getQuotaBackoffDurationMs(): number {
+  // Back off up to 15 minutes (or until 2 minutes after next 00:00 PST / 08:00 UTC reset, whichever is shorter)
+  const now = new Date();
+  const nextUtcReset = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 2, 0);
+  const nextResetMs = nextUtcReset > Date.now() ? nextUtcReset : nextUtcReset + 24 * 60 * 60 * 1000;
+  return Math.max(60 * 1000, Math.min(nextResetMs - Date.now(), 15 * 60 * 1000));
+}
+
+let firestoreWriteBackoffUntil = (() => {
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('ita_firestore_write_pause_until_v1');
+      localStorage.removeItem('ita_firestore_write_pause_until_v2');
+      const raw = localStorage.getItem(WRITE_PAUSE_STORAGE_KEY);
+      if (raw) {
+        const parsed = Number(raw);
+        // Never keep a stale pause longer than 20 minutes across refreshes
+        if (Number.isFinite(parsed) && parsed > Date.now() && parsed - Date.now() <= 20 * 60 * 1000) {
+          return parsed;
+        }
+        localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
+      }
+    }
+  } catch {}
+  return 0;
+})();
+
+let quotaHydrationPromise: Promise<void> | null = null;
+
+function initQuotaStatusFromServer(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!quotaHydrationPromise) {
+    quotaHydrationPromise = fetch('/api/firestore-quota-status', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const serverPausedUntil = Number(data?.pausedUntil || 0);
+        if (
+          Number.isFinite(serverPausedUntil) &&
+          serverPausedUntil > firestoreWriteBackoffUntil &&
+          serverPausedUntil - Date.now() <= 20 * 60 * 1000
+        ) {
+          firestoreWriteBackoffUntil = serverPausedUntil;
+          try {
+            localStorage.setItem(WRITE_PAUSE_STORAGE_KEY, String(serverPausedUntil));
+          } catch {}
+          reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)', serverPausedUntil);
+        }
+      })
+      .catch(() => {});
+  }
+  return quotaHydrationPromise;
+}
+
+async function ensureQuotaStatusHydrated(): Promise<void> {
+  try {
+    await Promise.race([
+      initQuotaStatusFromServer(),
+      new Promise<void>((resolve) => setTimeout(resolve, 300)),
+    ]);
+  } catch {}
+}
+
+export function isFirestoreWritePaused(): boolean {
+  if (Date.now() >= firestoreWriteBackoffUntil) {
+    if (firestoreWriteBackoffUntil > 0) {
+      firestoreWriteBackoffUntil = 0;
+      try {
+        if (typeof window !== 'undefined') localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
+      } catch {}
+    }
+    return false;
+  }
+  return true;
+}
+
+export function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    msg.includes('resource-exhausted') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+}
+
+export function markFirestoreQuotaExceeded(durationMs?: number): void {
+  const backoff = durationMs ?? getQuotaBackoffDurationMs();
+  const until = Date.now() + backoff;
+  if (until > firestoreWriteBackoffUntil) {
+    firestoreWriteBackoffUntil = until;
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(WRITE_PAUSE_STORAGE_KEY, String(until));
+        fetch('/api/firestore-quota-status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pausedUntil: until }),
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+  reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)', firestoreWriteBackoffUntil);
+}
+
+export function pauseFirestoreWrites(durationMs: number, _terminateActiveStream = false): void {
+  markFirestoreQuotaExceeded(Math.min(durationMs, 15 * 60 * 1000));
+}
+
+export async function resetFirestoreWritePause(): Promise<void> {
+  firestoreWriteBackoffUntil = 0;
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
+      fetch('/api/firestore-quota-status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pausedUntil: 0 }),
+      }).catch(() => {});
+    }
+  } catch {}
+  if (db) {
+    try {
+      await enableNetwork(db);
+    } catch {}
+  }
+  reportCloudSyncState('syncing', 'Checking Cloud Sync...');
+}
+
+// Startup connection check (skips silently if cached quota pause is already active)
 async function testConnection() {
   if (!db) return;
+  await ensureQuotaStatusHydrated();
+  if (isFirestoreWritePaused()) {
+    reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)', firestoreWriteBackoffUntil);
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Firestore appears offline. Please check your Firebase configuration.');
+      reportCloudSyncState('offline', 'Cloud Offline (Local Save)');
     }
   }
 }
 if (typeof window !== 'undefined') {
+  initQuotaStatusFromServer();
   testConnection();
 }
 
@@ -163,26 +366,9 @@ function markPhotoKeySynced(photoKey: string) {
   } catch {}
 }
 
-const WRITE_PAUSE_STORAGE_KEY = 'ita_firestore_write_pause_until_v2';
 const LAST_SYNC_SIG_STORAGE_KEY = 'ita_firestore_last_sync_sig_v1';
 
-let firestoreWriteBackoffUntil = (() => {
-  try {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('ita_firestore_write_pause_until_v1');
-      const raw = localStorage.getItem(WRITE_PAUSE_STORAGE_KEY);
-      if (raw) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed) && parsed > Date.now()) return parsed;
-        localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
-      }
-    }
-  } catch {}
-  return 0;
-})();
-
 let storageBucketAvailable = true;
-let firestoreNetworkPausedForQuota = false;
 
 const lastSyncedSigMap = new Map<string, string>((() => {
   try {
@@ -252,94 +438,91 @@ function computeDraftContentSignature(draft: any): string {
   }
 }
 
-let quotaHydrationPromise: Promise<void> | null = null;
+// Build fast lookup tables for compacting static checkpoint text before Firestore writes
+const DEFAULT_SECTION_MAP = new Map<string, AuditSection>(
+  DEFAULT_AUDIT_SECTIONS.map((s) => [s.id, s])
+);
+const DEFAULT_CP_MAP = new Map<string, any>();
+DEFAULT_AUDIT_SECTIONS.forEach((s) => {
+  s.checkpoints.forEach((cp) => {
+    DEFAULT_CP_MAP.set(cp.id, cp);
+  });
+});
 
-function initQuotaStatusFromServer(): Promise<void> {
-  if (typeof window === 'undefined') return Promise.resolve();
-  if (!quotaHydrationPromise) {
-    quotaHydrationPromise = fetch('/api/firestore-quota-status', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        const serverPausedUntil = Number(data?.pausedUntil || 0);
-        if (Number.isFinite(serverPausedUntil) && serverPausedUntil > firestoreWriteBackoffUntil) {
-          firestoreWriteBackoffUntil = serverPausedUntil;
-          try {
-            localStorage.setItem(WRITE_PAUSE_STORAGE_KEY, String(serverPausedUntil));
-          } catch {}
-        }
-      })
-      .catch(() => {});
-  }
-  return quotaHydrationPromise;
-}
-
-if (typeof window !== 'undefined') {
-  initQuotaStatusFromServer();
-}
-
-async function ensureQuotaStatusHydrated(): Promise<void> {
-  try {
-    await Promise.race([
-      initQuotaStatusFromServer(),
-      new Promise<void>((resolve) => setTimeout(resolve, 400)),
-    ]);
-  } catch {}
-}
-
-export function isFirestoreWritePaused(): boolean {
-  return Date.now() < firestoreWriteBackoffUntil;
-}
-
-export function pauseFirestoreWrites(durationMs: number, terminateActiveStream = false): void {
-  const until = Date.now() + durationMs;
-  if (until > firestoreWriteBackoffUntil) {
-    firestoreWriteBackoffUntil = until;
-    try {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(WRITE_PAUSE_STORAGE_KEY, String(until));
-        fetch('/api/firestore-quota-status', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pausedUntil: until }),
-        }).catch(() => {});
+/**
+ * Strips unchanged static checkpoint descriptions/guidelines before writing to Firestore
+ * (~40KB -> ~2KB), slashing Enterprise Read/Write units by 15x-20x without losing any data.
+ */
+export function compactSectionsForCloud(sections?: AuditSection[] | null): any[] | null {
+  if (!Array.isArray(sections)) return null;
+  return sections.map((sec) => {
+    const defSec = DEFAULT_SECTION_MAP.get(sec.id);
+    const compactedCps = (sec.checkpoints || []).map((cp: any) => {
+      const defCp = DEFAULT_CP_MAP.get(cp.id);
+      if (!defCp || cp.isCustom) {
+        return cp;
       }
-    } catch {}
-  }
-  if (terminateActiveStream && db && !firestoreNetworkPausedForQuota) {
-    firestoreNetworkPausedForQuota = true;
-    const activeDb = db;
-    // Clear db reference and terminate instance so Firestore SDK WriteStream cannot log 60s retry errors
-    db = null;
-    disableNetwork(activeDb)
-      .catch(() => {})
-      .finally(() => {
-        terminate(activeDb).catch(() => {});
-      });
-  }
+      const out: any = {
+        id: cp.id,
+        code: cp.code,
+        score: cp.score ?? null,
+        notes: cp.notes || '',
+        images: Array.isArray(cp.images) ? cp.images : [],
+      };
+      if (cp.title && cp.title !== defCp.title) out.title = cp.title;
+      if (cp.description && cp.description !== defCp.description) out.description = cp.description;
+      if (cp.guidelines && cp.guidelines !== defCp.guidelines) out.guidelines = cp.guidelines;
+      if (cp.requirement) out.requirement = cp.requirement;
+      if (cp.isUpdated) out.isUpdated = true;
+      if (cp.lastSyncedAt) out.lastSyncedAt = cp.lastSyncedAt;
+      return out;
+    });
+
+    const outSec: any = {
+      id: sec.id,
+      checkpoints: compactedCps,
+    };
+    if (!defSec || sec.name !== defSec.name) outSec.name = sec.name;
+    if (!defSec || sec.code !== defSec.code) outSec.code = sec.code;
+    if (!defSec || sec.iconName !== defSec.iconName) outSec.iconName = sec.iconName;
+    if (!defSec || sec.description !== defSec.description) outSec.description = sec.description;
+    return outSec;
+  });
 }
 
-export async function resetFirestoreWritePause(): Promise<void> {
-  firestoreWriteBackoffUntil = 0;
-  try {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem(WRITE_PAUSE_STORAGE_KEY);
-    }
-  } catch {}
-  if (db && firestoreNetworkPausedForQuota) {
-    firestoreNetworkPausedForQuota = false;
-    try {
-      await enableNetwork(db);
-    } catch {}
-  }
-}
-
-function isQuotaError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err || '');
-  return (
-    msg.includes('resource-exhausted') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('Quota limit exceeded')
-  );
+/**
+ * Re-expands compact Firestore draft sections back into full AuditSection[] using DEFAULT_AUDIT_SECTIONS.
+ */
+export function expandSectionsFromCloud(sections?: any[] | null): AuditSection[] | undefined {
+  if (!Array.isArray(sections) || sections.length === 0) return undefined;
+  return sections.map((sec: any) => {
+    const defSec = DEFAULT_SECTION_MAP.get(sec.id);
+    const expandedCps = Array.isArray(sec.checkpoints)
+      ? sec.checkpoints.map((cp: any) => {
+          const defCp = DEFAULT_CP_MAP.get(cp.id);
+          return {
+            ...(defCp || {}),
+            ...cp,
+            title: cp.title || defCp?.title || '',
+            description: cp.description || defCp?.description || '',
+            guidelines: cp.guidelines || defCp?.guidelines || '',
+            code: cp.code || defCp?.code || '',
+            score: cp.score ?? null,
+            notes: cp.notes || '',
+            images: Array.isArray(cp.images) ? cp.images : [],
+          };
+        })
+      : defSec?.checkpoints || [];
+    return {
+      ...(defSec || {}),
+      ...sec,
+      name: sec.name || defSec?.name || sec.id,
+      code: sec.code || defSec?.code || '',
+      iconName: sec.iconName || defSec?.iconName || 'CheckSquare',
+      description: sec.description || defSec?.description || '',
+      checkpoints: expandedCps,
+    };
+  });
 }
 
 function isWriteTimeoutError(err: unknown): boolean {
@@ -379,6 +562,7 @@ async function ensureCloudPhotoStored(
   const photoKey = `${safeId}_${dataUrl.length}_${hashStringFNV1a(dataUrl)}`;
 
   fetchedPhotoDataCache.set(photoKey, dataUrl);
+  saveCloudPhotoToIDB(photoKey, dataUrl).catch(() => {});
 
   if (syncedPhotoKeySet.has(photoKey)) {
     return `${CLOUD_PHOTO_PREFIX}${photoKey}`;
@@ -410,7 +594,7 @@ async function ensureCloudPhotoStored(
     }
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
+      markFirestoreQuotaExceeded();
     }
     logFirestoreError(err, OperationType.WRITE, `${DRAFT_PHOTOS_COLLECTION}/${photoKey}`);
   }
@@ -445,6 +629,13 @@ async function resolveCloudPhotoRef(url?: string): Promise<string | undefined> {
     return fetchedPhotoDataCache.get(photoKey)!;
   }
 
+  // Check persistent IndexedDB photo cache first (0 Firestore reads on page reload!)
+  const cachedInIdb = await getCachedCloudPhotoFromIDB(photoKey).catch(() => null);
+  if (cachedInIdb) {
+    fetchedPhotoDataCache.set(photoKey, cachedInIdb);
+    return cachedInIdb;
+  }
+
   if (!db) return url;
   try {
     const photoRef = doc(db, DRAFT_PHOTOS_COLLECTION, photoKey);
@@ -453,10 +644,14 @@ async function resolveCloudPhotoRef(url?: string): Promise<string | undefined> {
       const data = snap.data();
       if (data?.dataUrl && typeof data.dataUrl === 'string') {
         fetchedPhotoDataCache.set(photoKey, data.dataUrl);
+        saveCloudPhotoToIDB(photoKey, data.dataUrl).catch(() => {});
         return data.dataUrl;
       }
     }
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.GET, `${DRAFT_PHOTOS_COLLECTION}/${photoKey}`);
   }
   return url;
@@ -740,6 +935,7 @@ export async function syncDraftToFirestore(
 
     const baseDraft = {
       ...draft,
+      sections: compactSectionsForCloud(draft.sections),
       ownerEmail: normalizedEmail,
       senderClientId: clientId || null,
       updatedAt: draft.updatedAt || updatedAt,
@@ -754,22 +950,25 @@ export async function syncDraftToFirestore(
     if (isFirestoreWritePaused()) {
       return {
         ok: false,
-        error: 'Firestore daily write quota paused; saved locally',
+        error: 'Firestore daily quota paused; saved locally',
         quotaPaused: true,
       };
     }
     const cleanDraft = sanitizeForFirestore(offloadedDraft);
     const serializedLen = JSON.stringify(cleanDraft).length;
     if (serializedLen > 950000) {
-      return { ok: false, error: 'Draft stored locally (cloud quota/size guard)' };
+      return { ok: false, error: 'Draft stored locally (cloud size guard)' };
     }
     await withTimeout(setDoc(docRef, cleanDraft, { merge: false }), 8000, 'Draft write timeout');
     saveLastSyncedSig(docId, contentSig);
+    reportCloudSyncState('synced', 'Live Synced');
     return { ok: true, updatedAt: cleanDraft.updatedAt || updatedAt };
   } catch (err) {
     const quotaHit = isQuotaError(err);
     if (quotaHit) {
-      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
+      markFirestoreQuotaExceeded();
+    } else if (!isWriteTimeoutError(err)) {
+      reportCloudSyncState('error', 'Cloud Write Failed (Local Save)');
     }
     logFirestoreError(err, OperationType.WRITE, path);
     return {
@@ -786,24 +985,43 @@ export async function syncDraftToFirestore(
  */
 export async function fetchDraftFromFirestore(userEmail?: string | null): Promise<any | null> {
   if (!db || !userEmail) return null;
+  if (isFirestoreWritePaused()) {
+    reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)', firestoreWriteBackoffUntil);
+    return null;
+  }
   const docId = getDraftDocId(userEmail);
   const path = `${DRAFT_COLLECTION}/${docId}`;
   try {
     const docRef = doc(db, DRAFT_COLLECTION, docId);
     let snap;
     try {
-      snap = await getDocFromServer(docRef);
-    } catch {
+      snap = await withTimeout(getDocFromServer(docRef), 6000, 'Server draft read timeout');
+    } catch (serverErr) {
+      if (isQuotaError(serverErr)) {
+        markFirestoreQuotaExceeded();
+        throw serverErr;
+      }
       snap = await getDoc(docRef);
     }
-    if (!snap.exists()) return null;
+    if (!snap.exists()) {
+      reportCloudSyncState('synced', 'Live Synced');
+      return null;
+    }
     const data = snap.data();
+    reportCloudSyncState('synced', 'Live Synced');
     if (!data || data.clearedAt) return null;
     if (data.factoryInfo || data.sections) {
-      return await hydratePayloadPhotos(data);
+      const hydrated = await hydratePayloadPhotos(data);
+      if (Array.isArray(hydrated.sections)) {
+        hydrated.sections = expandSectionsFromCloud(hydrated.sections);
+      }
+      return hydrated;
     }
     return null;
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.GET, path);
     return null;
   }
@@ -831,6 +1049,9 @@ export function subscribeToFirestoreDraft(
       async (snapshot) => {
         const wasFirst = isFirstSnapshot;
         isFirstSnapshot = false;
+        if (!snapshot.metadata?.fromCache && !isFirestoreWritePaused()) {
+          reportCloudSyncState('synced', 'Live Synced');
+        }
         if (!snapshot.exists()) return;
         const data = snapshot.data();
         if (!data) return;
@@ -862,6 +1083,9 @@ export function subscribeToFirestoreDraft(
         if (data.factoryInfo || data.sections) {
           const hydrated = await hydratePayloadPhotos(data);
           if (seq !== latestSnapshotSeq) return;
+          if (Array.isArray(hydrated.sections)) {
+            hydrated.sections = expandSectionsFromCloud(hydrated.sections);
+          }
           onUpdate({
             ...hydrated,
             _isRealtimeEvent: isRealtimeEvent,
@@ -869,10 +1093,18 @@ export function subscribeToFirestoreDraft(
         }
       },
       (error) => {
+        if (isQuotaError(error)) {
+          markFirestoreQuotaExceeded();
+        } else {
+          reportCloudSyncState('error', 'Cloud Stream Disconnected');
+        }
         logFirestoreError(error, OperationType.GET, path);
       }
     );
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.GET, path);
     return () => {};
   }
@@ -883,7 +1115,7 @@ export function subscribeToFirestoreDraft(
  * (quality.bd.eng@gmail.com) can inspect ongoing audits across all users.
  */
 export async function fetchAllActiveDraftsForAdmin(requesterEmail?: string | null): Promise<any[]> {
-  if (!db || !isAuditorAdmin(requesterEmail)) return [];
+  if (!db || !isAuditorAdmin(requesterEmail) || isFirestoreWritePaused()) return [];
   try {
     const colRef = collection(db, DRAFT_COLLECTION);
     const snap = await getDocs(colRef);
@@ -891,13 +1123,20 @@ export async function fetchAllActiveDraftsForAdmin(requesterEmail?: string | nul
     snap.forEach((d) => {
       const data = d.data();
       if (data && !data.clearedAt && (data.factoryInfo || data.sections)) {
-        list.push({ id: d.id, ...data });
+        list.push({
+          id: d.id,
+          ...data,
+          sections: Array.isArray(data.sections) ? expandSectionsFromCloud(data.sections) : data.sections,
+        });
       }
     });
     return list.sort(
       (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
     );
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.LIST, DRAFT_COLLECTION);
     return [];
   }
@@ -921,7 +1160,11 @@ export function subscribeToAllActiveDraftsForAdmin(
         snap.forEach((d) => {
           const data = d.data();
           if (data && !data.clearedAt && (data.factoryInfo || data.sections)) {
-            list.push({ id: d.id, ...data });
+            list.push({
+              id: d.id,
+              ...data,
+              sections: Array.isArray(data.sections) ? expandSectionsFromCloud(data.sections) : data.sections,
+            });
           }
         });
         list.sort(
@@ -930,10 +1173,16 @@ export function subscribeToAllActiveDraftsForAdmin(
         onUpdate(list);
       },
       (error) => {
+        if (isQuotaError(error)) {
+          markFirestoreQuotaExceeded();
+        }
         logFirestoreError(error, OperationType.LIST, DRAFT_COLLECTION);
       }
     );
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.LIST, DRAFT_COLLECTION);
     return () => {};
   }
@@ -970,7 +1219,7 @@ export async function clearFirestoreDraft(
     lastSyncedSigMap.delete(docId);
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
+      markFirestoreQuotaExceeded();
     }
     logFirestoreError(err, OperationType.WRITE, path);
   }
@@ -994,7 +1243,7 @@ export async function saveAuditToFirestore(report: AuditReportData): Promise<voi
     await withTimeout(setDoc(docRef, sanitizeForFirestore(payloadToSave)), 10000, 'Save audit write timeout');
   } catch (err) {
     if (isQuotaError(err)) {
-      pauseFirestoreWrites(2 * 60 * 60 * 1000, true);
+      markFirestoreQuotaExceeded();
     }
     logFirestoreError(err, OperationType.WRITE, path);
   }
@@ -1003,16 +1252,19 @@ export async function saveAuditToFirestore(report: AuditReportData): Promise<voi
 /**
  * Loads saved audits from Firestore & hydrates any cloud-stored photos:
  * - Admin (quality.bd.eng@gmail.com) sees ALL auditors' reports
- * - Other signed-in auditors ONLY see their own submitted reports
+ * - Other signed-in auditors ONLY see their own submitted reports (query-filtered to minimize read units)
  */
 export async function fetchAuditsFromFirestore(requesterEmail?: string): Promise<AuditReportData[]> {
-  if (!db || !requesterEmail) return [];
+  if (!db || !requesterEmail || isFirestoreWritePaused()) return [];
   const normalizedRequester = requesterEmail.trim().toLowerCase();
   const adminAccess = isAuditorAdmin(normalizedRequester);
 
   try {
     const colRef = collection(db, AUDITS_COLLECTION);
-    const snap = await getDocs(colRef);
+    const q = adminAccess
+      ? colRef
+      : query(colRef, where('auditorEmail', '==', normalizedRequester));
+    const snap = await getDocs(q);
     const rawAudits: AuditReportData[] = [];
     snap.forEach((d) => {
       const data = d.data() as AuditReportData;
@@ -1024,6 +1276,9 @@ export async function fetchAuditsFromFirestore(requesterEmail?: string): Promise
     });
     return await Promise.all(rawAudits.map((a) => hydratePayloadPhotos(a)));
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.LIST, AUDITS_COLLECTION);
     return [];
   }
@@ -1032,7 +1287,7 @@ export async function fetchAuditsFromFirestore(requesterEmail?: string): Promise
 /**
  * Real-time subscription to submitted audit reports & CAP updates:
  * - Admin (quality.bd.eng@gmail.com) receives ALL auditors' reports live
- * - Regular auditors strictly receive ONLY their own submitted reports live
+ * - Regular auditors strictly receive ONLY their own submitted reports live (query-filtered)
  */
 export function subscribeToAuditsForUser(
   requesterEmail: string | null | undefined,
@@ -1045,8 +1300,11 @@ export function subscribeToAuditsForUser(
 
   try {
     const colRef = collection(db, AUDITS_COLLECTION);
+    const q = adminAccess
+      ? colRef
+      : query(colRef, where('auditorEmail', '==', normalizedRequester));
     return onSnapshot(
-      colRef,
+      q,
       async (snap) => {
         const seq = ++latestSeq;
         const rawAudits: AuditReportData[] = [];
@@ -1067,10 +1325,16 @@ export function subscribeToAuditsForUser(
         onUpdate(hydrated);
       },
       (error) => {
+        if (isQuotaError(error)) {
+          markFirestoreQuotaExceeded();
+        }
         logFirestoreError(error, OperationType.LIST, AUDITS_COLLECTION);
       }
     );
   } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
     logFirestoreError(err, OperationType.LIST, AUDITS_COLLECTION);
     return () => {};
   }

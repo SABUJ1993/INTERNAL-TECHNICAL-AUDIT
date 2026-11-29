@@ -25,9 +25,14 @@ import {
   firestoreResetUserPassword,
   isFirestoreWritePaused,
   resetFirestoreWritePause,
+  subscribeToCloudSyncStatus,
+  getCloudSyncStatus,
+  reportCloudSyncState,
+  FIRESTORE_UPGRADE_URL,
   ADMIN_EMAIL,
   isAuditorAdmin,
 } from './firebase';
+export type { CloudSyncState, CloudSyncStatus } from './firebase';
 
 const LOCAL_STORAGE_KEY = 'qualitech_audits_v1';
 const CURRENT_AUDIT_KEY = 'qualitech_active_audit_v1';
@@ -504,10 +509,8 @@ export function logoutAuditor(targetEmail?: string | null): void {
   }
 }
 
-// Local cache + server sync for audits:
-// - Admin (quality.bd.eng@gmail.com) sees all reports
-// - Regular auditors strictly see ONLY their own submitted audits (for CAP management)
-export async function fetchAllAudits(requesterEmail?: string): Promise<AuditReportData[]> {
+// Fast local + Express server audit fetch (Firestore audits come via real-time subscribeToAuditsForUser to avoid double reads)
+export async function fetchLocalAndServerAudits(requesterEmail?: string): Promise<AuditReportData[]> {
   const effectiveEmail = (requesterEmail || getCurrentUser()?.email || '').trim().toLowerCase();
   if (!effectiveEmail) {
     return [];
@@ -526,19 +529,10 @@ export async function fetchAllAudits(requesterEmail?: string): Promise<AuditRepo
         serverAudits = await res.json();
       }
     } catch (e) {
-      console.warn('Could not fetch audits from server, loading local/Firestore cache', e);
+      console.warn('Could not fetch audits from server, loading local cache', e);
     }
   }
 
-  // Load from Firestore (cloud database)
-  let firestoreAudits: AuditReportData[] = [];
-  try {
-    firestoreAudits = await fetchAuditsFromFirestore(effectiveEmail);
-  } catch (err) {
-    console.warn('Error reading audits from Firestore', err);
-  }
-
-  // Load from IndexedDB (handles 500+ photos without localStorage quota limit)
   let idbAudits: AuditReportData[] = [];
   try {
     idbAudits = await loadAuditsFromIndexedDB();
@@ -546,7 +540,6 @@ export async function fetchAllAudits(requesterEmail?: string): Promise<AuditRepo
     console.warn('Error reading audits from IndexedDB', err);
   }
 
-  // Merge with localStorage
   let localAudits: AuditReportData[] = [];
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -573,14 +566,47 @@ export async function fetchAllAudits(requesterEmail?: string): Promise<AuditRepo
 
   addFiltered(localAudits);
   addFiltered(idbAudits);
-  addFiltered(firestoreAudits);
   addFiltered(serverAudits);
 
-  const merged = Array.from(map.values()).sort(
+  return Array.from(map.values()).sort(
     (a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime()
   );
+}
 
-  return merged;
+// Local cache + server sync for audits:
+// - Admin (quality.bd.eng@gmail.com) sees all reports
+// - Regular auditors strictly see ONLY their own submitted audits (for CAP management)
+export async function fetchAllAudits(requesterEmail?: string): Promise<AuditReportData[]> {
+  const effectiveEmail = (requesterEmail || getCurrentUser()?.email || '').trim().toLowerCase();
+  if (!effectiveEmail) {
+    return [];
+  }
+  const adminAccess = isAuditorAdmin(effectiveEmail);
+
+  const [baseAudits, firestoreAudits] = await Promise.all([
+    fetchLocalAndServerAudits(effectiveEmail),
+    fetchAuditsFromFirestore(effectiveEmail).catch(() => [] as AuditReportData[]),
+  ]);
+
+  const map = new Map<string, AuditReportData>();
+  const addFiltered = (list: AuditReportData[]) => {
+    list.forEach((a) => {
+      if (!a || !a.id) return;
+      if (adminAccess || (a.auditorEmail && a.auditorEmail.trim().toLowerCase() === effectiveEmail)) {
+        const prev = map.get(a.id);
+        if (!prev || new Date(a.updatedAt || a.createdAt).getTime() >= new Date(prev.updatedAt || prev.createdAt).getTime()) {
+          map.set(a.id, a);
+        }
+      }
+    });
+  };
+
+  addFiltered(baseAudits);
+  addFiltered(firestoreAudits);
+
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime()
+  );
 }
 
 export async function saveAuditReport(rawReport: AuditReportData): Promise<AuditReportData> {
@@ -898,6 +924,47 @@ export function mergeDraftPreservingPhotos(
 }
 
 let firestoreAutoSyncTimer: any = null;
+const DRAFT_BROADCAST_CHANNEL_NAME = 'ita_live_draft_channel_v1';
+
+export interface DraftSyncResult {
+  ok: boolean;
+  updatedAt?: string;
+  error?: string;
+  quotaPaused?: boolean;
+  source?: 'firestore' | 'server' | 'local';
+}
+
+const draftSyncListeners = new Set<(result: DraftSyncResult) => void>();
+
+export function subscribeToDraftSyncEvents(cb: (result: DraftSyncResult) => void): () => void {
+  draftSyncListeners.add(cb);
+  return () => {
+    draftSyncListeners.delete(cb);
+  };
+}
+
+function emitDraftSyncResult(result: DraftSyncResult) {
+  draftSyncListeners.forEach((cb) => {
+    try {
+      cb(result);
+    } catch {}
+  });
+}
+
+function postSameOriginDraftBroadcast(draft: any, clientId: string, ownerEmail: string) {
+  try {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window && draft) {
+      const bc = new BroadcastChannel(DRAFT_BROADCAST_CHANNEL_NAME);
+      bc.postMessage({
+        ...draft,
+        ownerEmail,
+        senderClientId: clientId,
+        _isRealtimeEvent: true,
+      });
+      bc.close();
+    }
+  } catch {}
+}
 
 export async function saveActiveDraftImmediate(
   draft: any,
@@ -908,6 +975,9 @@ export async function saveActiveDraftImmediate(
     .toLowerCase();
   if (!currentEmail) {
     return { ok: false, error: 'Missing auditor email' };
+  }
+  if (draft && !hasMeaningfulDraftContent(draft)) {
+    return { ok: true };
   }
   const updatedAt = new Date().toISOString();
   const stampedDraft = draft
@@ -938,6 +1008,7 @@ export async function saveActiveDraftImmediate(
     } catch {}
 
     const clientId = getClientDeviceId();
+    postSameOriginDraftBroadcast(stampedDraft, clientId, currentEmail);
 
     if (await isBackendServerAvailable()) {
       fetch('/api/active-draft', {
@@ -953,16 +1024,20 @@ export async function saveActiveDraftImmediate(
     }
 
     if (isFirestoreWritePaused()) {
-      return {
+      reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)');
+      const quotaRes: DraftSyncResult = {
         ok: false,
         updatedAt,
-        error: 'Saved locally (Firestore daily write quota paused)',
+        error: 'Saved locally (Firestore daily quota paused)',
         quotaPaused: true,
+        source: 'local',
       };
+      emitDraftSyncResult(quotaRes);
+      return quotaRes;
     }
 
     try {
-      return await Promise.race([
+      const res = await Promise.race([
         syncDraftToFirestore(stampedDraft, clientId, currentEmail),
         new Promise<{ ok: boolean; updatedAt?: string; error?: string; quotaPaused?: boolean }>((resolve) =>
           setTimeout(
@@ -976,8 +1051,12 @@ export async function saveActiveDraftImmediate(
           )
         ),
       ]);
+      emitDraftSyncResult({ ...res, source: res.ok ? 'firestore' : 'local' });
+      return res;
     } catch {
-      return { ok: false, updatedAt, error: 'Saved locally' };
+      const failRes: DraftSyncResult = { ok: false, updatedAt, error: 'Saved locally', source: 'local' };
+      emitDraftSyncResult(failRes);
+      return failRes;
     }
   } else {
     clearDraftFromIndexedDB(currentEmail).catch(() => {});
@@ -1020,13 +1099,17 @@ export function saveActiveDraft(
   // 2. Ultra-light LocalStorage backup (isolated per user email, <10KB)
   writeLightLocalDraft(stampedDraft, currentEmail);
 
+  const clientId = getClientDeviceId();
+  if (stampedDraft) {
+    postSameOriginDraftBroadcast(stampedDraft, clientId, currentEmail);
+  }
+
   // 3. Fast Server SSE sync (250ms, no daily write quota)
   if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
   const serverDelay = isExplicitDelete ? 50 : 250;
   cloudSyncTimer = setTimeout(async () => {
     if ((await isBackendServerAvailable()) && stampedDraft) {
       try {
-        const clientId = getClientDeviceId();
         fetch('/api/active-draft', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1042,14 +1125,30 @@ export function saveActiveDraft(
     }
   }, serverDelay);
 
-  // 4. Debounced Firestore Cloud Sync (2.5s on content edits so Mobile <-> PC syncs quickly while debouncing typing)
-  if (!skipFirestore && !isFirestoreWritePaused()) {
+  // 4. Debounced Firestore Cloud Sync (3.5s on content edits so Mobile <-> PC syncs quickly while protecting daily quota)
+  if (!skipFirestore) {
+    if (isFirestoreWritePaused()) {
+      reportCloudSyncState('quota-exceeded', 'Cloud Quota Exceeded (Local Save)');
+      emitDraftSyncResult({
+        ok: false,
+        updatedAt,
+        quotaPaused: true,
+        error: 'Firestore daily quota paused',
+        source: 'local',
+      });
+      return;
+    }
     if (firestoreAutoSyncTimer) clearTimeout(firestoreAutoSyncTimer);
-    const firestoreDelay = isExplicitDelete ? 150 : 2500;
+    const firestoreDelay = isExplicitDelete ? 150 : 3500;
     firestoreAutoSyncTimer = setTimeout(() => {
       try {
-        const clientId = getClientDeviceId();
-        syncDraftToFirestore(stampedDraft, clientId, currentEmail).catch(() => {});
+        syncDraftToFirestore(stampedDraft, clientId, currentEmail)
+          .then((res) => {
+            emitDraftSyncResult({ ...res, source: res.ok ? 'firestore' : 'local' });
+          })
+          .catch(() => {
+            emitDraftSyncResult({ ok: false, error: 'Cloud write failed', source: 'local' });
+          });
       } catch (err) {
         console.warn('Failed triggering Firestore draft sync', err);
       }
@@ -1069,6 +1168,10 @@ export {
   clearDraftFromIndexedDB,
   isFirestoreWritePaused,
   resetFirestoreWritePause,
+  subscribeToCloudSyncStatus,
+  getCloudSyncStatus,
+  reportCloudSyncState,
+  FIRESTORE_UPGRADE_URL,
   ADMIN_EMAIL,
   isAuditorAdmin,
 };
@@ -1239,11 +1342,34 @@ export function subscribeToLiveDraftStream(
     }
   }
 
+  // Same-browser instant BroadcastChannel listener
+  let broadcastChannel: BroadcastChannel | null = null;
+  try {
+    if ('BroadcastChannel' in window && effectiveEmail) {
+      broadcastChannel = new BroadcastChannel(DRAFT_BROADCAST_CHANNEL_NAME);
+      broadcastChannel.onmessage = (ev: MessageEvent) => {
+        const draft = ev.data;
+        if (!draft) return;
+        const currentDeviceId = getClientDeviceId();
+        if (draft.senderClientId && draft.senderClientId === currentDeviceId) return;
+        if (!draft.ownerEmail || draft.ownerEmail.trim().toLowerCase() !== effectiveEmail) return;
+        if (draft.factoryInfo || draft.sections) {
+          onRemoteUpdate({ ...draft, _isRealtimeEvent: true });
+        }
+      };
+    }
+  } catch {}
+
   connect();
 
   return () => {
     isClosed = true;
     if (retryTimer) clearTimeout(retryTimer);
+    if (broadcastChannel) {
+      try {
+        broadcastChannel.close();
+      } catch {}
+    }
     if (eventSource) {
       eventSource.close();
       eventSource = null;
