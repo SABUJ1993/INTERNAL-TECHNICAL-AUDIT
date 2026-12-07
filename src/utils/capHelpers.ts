@@ -32,7 +32,11 @@ export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
             checkpointTitle: cp.title,
             originalScore: cp.score,
             originalNotes: cp.notes || existing.originalNotes || '',
-            originalImages: cp.images && cp.images.length > 0 ? cp.images : existing.originalImages || [],
+            originalImages: existing.hideOriginalImages
+              ? []
+              : cp.images && cp.images.length > 0
+              ? cp.images
+              : existing.originalImages || [],
           });
         } else {
           const defaultDays = cp.score === 'critical' ? 2 : cp.score === 'major' ? 14 : 30;
@@ -60,11 +64,16 @@ export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
     });
   });
 
-  // Also preserve any custom manually-opened / Admin-issued CAP items
+  // Also preserve any manually-issued / custom CAP items (including CAPs issued on Good/N/A/Unscored checkpoints)
   (report.capItems || []).forEach((item) => {
     const key = item.checkpointId || item.id;
-    if (!seenIds.has(key) && !dismissedSet.has(key) && !dismissedSet.has(item.id) && item.id.startsWith('cap-custom-')) {
-      derived.push(item);
+    const isManualOrCustom =
+      item.id.startsWith('cap-custom-') || Boolean(item.issuedAt) || Boolean(item.hideOriginalImages);
+    if (!seenIds.has(key) && !dismissedSet.has(key) && !dismissedSet.has(item.id) && isManualOrCustom) {
+      derived.push({
+        ...item,
+        originalImages: item.hideOriginalImages ? [] : item.originalImages || [],
+      });
     }
   });
 

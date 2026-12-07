@@ -220,6 +220,7 @@ export interface CapItem {
   verifiedBy?: string;
   issuedBy?: string;
   issuedAt?: string;
+  hideOriginalImages?: boolean;
 }
 
 export interface AuditorUser {

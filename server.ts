@@ -197,25 +197,65 @@ app.post('/api/firestore-quota-status', (req, res) => {
   }
 });
 
+function getCurrentVersionPayload(): {
+  version: string;
+  buildTime: number;
+  buildDate?: string;
+  appName: string;
+} {
+  const candidates = [
+    path.join(__dirname, 'public', 'version.json'),
+    path.join(__dirname, 'dist', 'version.json'),
+  ];
+  let best: any = null;
+  for (const filePath of candidates) {
+    if (fs.existsSync(filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && (parsed.version || parsed.buildTime)) {
+          if (!best || Number(parsed.buildTime || 0) > Number(best.buildTime || 0)) {
+            best = parsed;
+          }
+        }
+      } catch {}
+    }
+  }
+  return (
+    best || {
+      version: '2.15.0',
+      buildTime: Date.now(),
+      appName: 'Internal Technical Audit',
+    }
+  );
+}
+
+let lastBroadcastVersionSig = '';
+
+function checkAndBroadcastVersionUpdate() {
+  const info = getCurrentVersionPayload();
+  const sig = `${info.version}:${info.buildTime}`;
+  if (!lastBroadcastVersionSig) {
+    lastBroadcastVersionSig = sig;
+    return;
+  }
+  if (sig !== lastBroadcastVersionSig) {
+    lastBroadcastVersionSig = sig;
+    const msg = `event: app_version\ndata: ${JSON.stringify(info)}\n\n`;
+    sseClients.forEach((client) => {
+      try {
+        client.res.write(msg);
+      } catch {}
+    });
+  }
+}
+
+setInterval(checkAndBroadcastVersionUpdate, 10000);
+
 app.get(['/api/version', '/version.json'], (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
-
-  const versionPath = path.join(__dirname, 'public', 'version.json');
-  if (fs.existsSync(versionPath)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(versionPath, 'utf8'));
-      return res.json(data);
-    } catch {
-      // fallback
-    }
-  }
-  res.json({
-    version: '2.7.0',
-    buildTime: Date.now(),
-    appName: 'Internal Technical Audit',
-  });
+  return res.json(getCurrentVersionPayload());
 });
 
 // In-memory verification code registry (Gmail OTP)
@@ -451,6 +491,11 @@ app.get('/api/active-draft/stream', (req, res) => {
   const clientId = `client_${Date.now()}_${Math.random().toString(36).substring(7)}`;
   const newClient: SSEClient = { id: clientId, email: clientEmail, res };
   sseClients.push(newClient);
+
+  // Send current app version immediately so client detects server updates right away
+  try {
+    res.write(`event: app_version\ndata: ${JSON.stringify(getCurrentVersionPayload())}\n\n`);
+  } catch {}
 
   // Send initial current draft immediately ONLY for this email
   const currentDraft = clientEmail ? loadActiveDraft(clientEmail) : null;
@@ -702,8 +747,26 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.join(__dirname, 'dist')));
+    app.use(
+      express.static(path.join(__dirname, 'dist'), {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'manifest.webmanifest' ||
+            base === 'version.json'
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(__dirname, 'dist', 'index.html'));
     });
   }

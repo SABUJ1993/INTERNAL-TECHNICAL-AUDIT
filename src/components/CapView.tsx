@@ -54,15 +54,29 @@ export const CapView: React.FC<Props> = ({
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [issueMode, setIssueMode] = useState<'checkpoint' | 'custom'>('checkpoint');
+  const [modalSectionFilter, setModalSectionFilter] = useState<string>('all');
+  const [modalSearch, setModalSearch] = useState('');
+  const [selectedCheckpointRef, setSelectedCheckpointRef] = useState<{
+    sectionId: string;
+    sectionName: string;
+    checkpointId: string;
+    checkpointCode: string;
+    checkpointTitle: string;
+  } | null>(null);
   const [customTitle, setCustomTitle] = useState('');
   const [customNotes, setCustomNotes] = useState('');
   const [customSection, setCustomSection] = useState('General Quality & Compliance');
   const [customSeverity, setCustomSeverity] = useState<Exclude<ScoreOption, null | 'none' | 'na'>>('major');
   const [customOwner, setCustomOwner] = useState(report.factoryInfo.contactPerson || '');
+  const [customClosedBy, setCustomClosedBy] = useState(
+    currentUser?.name || report.factoryInfo.auditorName || ''
+  );
   const [customTargetDate, setCustomTargetDate] = useState(
     new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]
   );
-  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const cameraInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const galleryInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const openCount = capItems.filter((c) => c.status === 'open').length;
   const inProgressCount = capItems.filter((c) => c.status === 'in-progress').length;
@@ -84,7 +98,8 @@ export const CapView: React.FC<Props> = ({
       if (field === 'status') {
         if (value === 'closed') {
           next.closedAt = new Date().toISOString();
-          next.verifiedBy = currentUser?.name || report.factoryInfo.auditorName || 'Auditor';
+          next.verifiedBy =
+            item.verifiedBy?.trim() || currentUser?.name || report.factoryInfo.auditorName || 'Auditor';
         } else {
           next.closedAt = undefined;
         }
@@ -138,6 +153,20 @@ export const CapView: React.FC<Props> = ({
     commitCapChange(updated);
   };
 
+  const handleToggleClosurePhotoConfirm = (capId: string, photoId: string) => {
+    const updated = capItems.map((item) =>
+      item.id === capId
+        ? {
+            ...item,
+            closureImages: (item.closureImages || []).map((img) =>
+              img.id === photoId ? { ...img, isConfirmed: !img.isConfirmed } : img
+            ),
+          }
+        : item
+    );
+    commitCapChange(updated);
+  };
+
   const handleSaveCap = async () => {
     try {
       setSaving(true);
@@ -152,36 +181,147 @@ export const CapView: React.FC<Props> = ({
   const handleDownloadCapPdf = async () => {
     try {
       setDownloadingPdf(true);
-      await generateCapPdf(report, capItems);
+      await generateCapPdf(
+        report,
+        capItems,
+        currentUser?.name || report.factoryInfo.auditorName || undefined
+      );
     } finally {
       setDownloadingPdf(false);
     }
   };
 
+  const openIssueCapModal = () => {
+    setIssueMode('checkpoint');
+    setModalSectionFilter('all');
+    setModalSearch('');
+    setSelectedCheckpointRef(null);
+    setCustomTitle('');
+    setCustomNotes('');
+    setCustomSection('General Quality & Compliance');
+    setCustomSeverity('major');
+    setCustomOwner(report.factoryInfo.contactPerson || '');
+    setCustomClosedBy(currentUser?.name || report.factoryInfo.auditorName || '');
+    setCustomTargetDate(new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]);
+    setShowCustomModal(true);
+  };
+
+  const handleSelectModalCheckpoint = (
+    sec: { id: string; name: string },
+    cp: { id: string; code: string; title: string; score: ScoreOption; notes: string; description: string }
+  ) => {
+    setSelectedCheckpointRef({
+      sectionId: sec.id,
+      sectionName: sec.name,
+      checkpointId: cp.id,
+      checkpointCode: cp.code,
+      checkpointTitle: cp.title,
+    });
+    const sev: Exclude<ScoreOption, null | 'none' | 'na'> =
+      cp.score === 'critical' || cp.score === 'major' || cp.score === 'minor' ? cp.score : 'major';
+    setCustomSeverity(sev);
+    const days = sev === 'critical' ? 2 : sev === 'major' ? 14 : 30;
+    setCustomTargetDate(new Date(Date.now() + days * 86400000).toISOString().split('T')[0]);
+    setCustomSection(sec.name);
+    setCustomTitle(cp.title);
+    setCustomNotes(cp.notes?.trim() || cp.description || '');
+  };
+
   const handleAddCustomCap = () => {
-    if (!customTitle.trim()) return;
+    if (issueMode === 'checkpoint' && !selectedCheckpointRef) return;
+    if (issueMode === 'custom' && !customTitle.trim()) return;
+
     const nowIso = new Date().toISOString();
-    const newItem: CapItem = {
-      id: `cap-custom-${Date.now()}`,
-      checkpointId: `cap-custom-${Date.now()}`,
-      sectionId: 'custom',
-      sectionName: customSection.trim() || 'General Quality & Compliance',
-      checkpointCode: `CAP-${capItems.length + 1}`,
-      checkpointTitle: customTitle.trim(),
-      originalScore: customSeverity,
-      originalNotes: customNotes.trim() || 'CAP issued for corrective action and closure verification.',
-      originalImages: [],
-      rootCause: '',
-      correctiveAction: '',
-      responsiblePerson: customOwner.trim() || report.factoryInfo.contactPerson || '',
-      targetDate: customTargetDate || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
-      status: 'open',
-      closureNotes: '',
-      closureImages: [],
-      issuedBy: isAdmin ? `Admin (${currentUser?.name || currentUser?.email})` : currentUser?.name || undefined,
-      issuedAt: nowIso,
-    };
-    commitCapChange([...capItems, newItem]);
+    const issuerLabel = isAdmin
+      ? `Admin (${currentUser?.name || currentUser?.email})`
+      : currentUser?.name || report.factoryInfo.auditorName || undefined;
+
+    if (issueMode === 'checkpoint' && selectedCheckpointRef) {
+      const existingIndex = capItems.findIndex(
+        (c) => c.checkpointId === selectedCheckpointRef.checkpointId
+      );
+
+      if (existingIndex >= 0) {
+        const updatedList = capItems.map((c, idx) =>
+          idx === existingIndex
+            ? {
+                ...c,
+                originalScore: customSeverity,
+                originalNotes:
+                  customNotes.trim() || c.originalNotes || 'CAP issued for corrective action.',
+                originalImages: [],
+                hideOriginalImages: true,
+                responsiblePerson:
+                  customOwner.trim() || c.responsiblePerson || report.factoryInfo.contactPerson || '',
+                targetDate: customTargetDate || c.targetDate,
+                verifiedBy: customClosedBy.trim() || c.verifiedBy,
+                issuedBy: issuerLabel,
+                issuedAt: nowIso,
+              }
+            : c
+        );
+        commitCapChange(updatedList);
+      } else {
+        const newItem: CapItem = {
+          id: `cap-custom-${Date.now()}`,
+          checkpointId: selectedCheckpointRef.checkpointId,
+          sectionId: selectedCheckpointRef.sectionId,
+          sectionName: selectedCheckpointRef.sectionName,
+          checkpointCode: selectedCheckpointRef.checkpointCode,
+          checkpointTitle: selectedCheckpointRef.checkpointTitle,
+          originalScore: customSeverity,
+          originalNotes:
+            customNotes.trim() || 'CAP issued for corrective action and closure verification.',
+          originalImages: [],
+          hideOriginalImages: true,
+          rootCause: '',
+          correctiveAction: '',
+          responsiblePerson: customOwner.trim() || report.factoryInfo.contactPerson || '',
+          targetDate:
+            customTargetDate || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
+          status: 'open',
+          closureNotes: '',
+          closureImages: [],
+          verifiedBy: customClosedBy.trim() || undefined,
+          issuedBy: issuerLabel,
+          issuedAt: nowIso,
+        };
+        const nextDismissed = (report.dismissedCapIds || []).filter(
+          (id) =>
+            id !== selectedCheckpointRef.checkpointId &&
+            id !== `cap-${selectedCheckpointRef.checkpointId}`
+        );
+        commitCapChange([...capItems, newItem], nextDismissed);
+      }
+    } else {
+      const newItem: CapItem = {
+        id: `cap-custom-${Date.now()}`,
+        checkpointId: `cap-custom-${Date.now()}`,
+        sectionId: 'custom',
+        sectionName: customSection.trim() || 'General Quality & Compliance',
+        checkpointCode: `CAP-${capItems.length + 1}`,
+        checkpointTitle: customTitle.trim(),
+        originalScore: customSeverity,
+        originalNotes:
+          customNotes.trim() || 'CAP issued for corrective action and closure verification.',
+        originalImages: [],
+        hideOriginalImages: true,
+        rootCause: '',
+        correctiveAction: '',
+        responsiblePerson: customOwner.trim() || report.factoryInfo.contactPerson || '',
+        targetDate:
+          customTargetDate || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0],
+        status: 'open',
+        closureNotes: '',
+        closureImages: [],
+        verifiedBy: customClosedBy.trim() || undefined,
+        issuedBy: issuerLabel,
+        issuedAt: nowIso,
+      };
+      commitCapChange([...capItems, newItem]);
+    }
+
+    setSelectedCheckpointRef(null);
     setCustomTitle('');
     setCustomNotes('');
     setShowCustomModal(false);
@@ -210,7 +350,7 @@ export const CapView: React.FC<Props> = ({
             ...item,
             status: 'closed' as CapStatus,
             closedAt: nowIso,
-            verifiedBy: verifier,
+            verifiedBy: item.verifiedBy?.trim() || verifier,
           }
     );
     await commitCapChange(updated);
@@ -252,11 +392,11 @@ export const CapView: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={() => setShowCustomModal(true)}
+            onClick={openIssueCapModal}
             className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>{isAdmin ? 'Issue New CAP' : 'Open Custom CAP'}</span>
+            <span>Issue New CAP</span>
           </button>
 
           {isAdmin && openCount + inProgressCount > 0 && (
@@ -358,24 +498,225 @@ export const CapView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Custom / Admin Issue CAP Modal */}
+      {/* Issue New CAP Modal — Shows ALL Sections & Checkpoints (Comments Only, No Audit Photos) */}
       {showCustomModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-base font-black text-slate-900">
-              {isAdmin ? 'Issue New CAP Item (Admin)' : 'Open New Custom CAP Item'}
-            </h3>
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Section / Department</label>
-                  <input
-                    type="text"
-                    value={customSection}
-                    onChange={(e) => setCustomSection(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
-                  />
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  Issue New CAP — Select Section &amp; Checkpoint
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  All audit sections, checkpoints &amp; audit comments are shown below (audit photos excluded).
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIssueMode('checkpoint')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                    issueMode === 'checkpoint'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  From Audit Checkpoints
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIssueMode('custom')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                    issueMode === 'custom'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  Custom Finding
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Body */}
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4 flex-1">
+              {issueMode === 'checkpoint' ? (
+                <>
+                  {/* Search & Section Filter Pills */}
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      value={modalSearch}
+                      onChange={(e) => setModalSearch(e.target.value)}
+                      placeholder="Search checkpoint code, title, or audit comment..."
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                    />
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                      <button
+                        type="button"
+                        onClick={() => setModalSectionFilter('all')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer ${
+                          modalSectionFilter === 'all'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        All Sections ({report.sections.length})
+                      </button>
+                      {report.sections.map((sec, idx) => (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          onClick={() => setModalSectionFilter(sec.id)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer ${
+                            modalSectionFilter === sec.id
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {idx + 1}. {sec.code} ({sec.checkpoints.length})
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* All Sections & Every Checkpoint List (Comments Only, Zero Photos) */}
+                  <div className="border border-slate-200 rounded-xl max-h-64 overflow-y-auto divide-y divide-slate-100 bg-slate-50/40">
+                    {report.sections
+                      .filter((sec) => modalSectionFilter === 'all' || sec.id === modalSectionFilter)
+                      .map((sec, secIdx) => {
+                        const q = modalSearch.trim().toLowerCase();
+                        const matchingCps = sec.checkpoints.filter((cp) => {
+                          if (!q) return true;
+                          return (
+                            cp.code.toLowerCase().includes(q) ||
+                            cp.title.toLowerCase().includes(q) ||
+                            (cp.notes || '').toLowerCase().includes(q)
+                          );
+                        });
+                        if (matchingCps.length === 0) return null;
+
+                        return (
+                          <div key={sec.id} className="bg-white">
+                            <div className="px-3 py-1.5 bg-slate-100/90 border-b border-slate-200 sticky top-0 z-10 flex items-center justify-between">
+                              <span className="text-[11px] font-black text-slate-800 uppercase tracking-wide">
+                                {secIdx + 1}. {sec.name} ({sec.code})
+                              </span>
+                              <span className="text-[10px] font-semibold text-slate-500">
+                                {matchingCps.length} checkpoints
+                              </span>
+                            </div>
+
+                            <div className="divide-y divide-slate-100">
+                              {matchingCps.map((cp) => {
+                                const isSelected = selectedCheckpointRef?.checkpointId === cp.id;
+                                const alreadyInCap = capItems.some((c) => c.checkpointId === cp.id);
+                                const scoreMeta = cp.score ? SCORE_DEFINITIONS[cp.score] : null;
+
+                                return (
+                                  <button
+                                    key={cp.id}
+                                    type="button"
+                                    onClick={() => handleSelectModalCheckpoint(sec, cp)}
+                                    className={`w-full text-left px-3 py-2.5 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
+                                      isSelected
+                                        ? 'bg-blue-50 ring-1 ring-inset ring-blue-500'
+                                        : 'hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-800 font-mono text-[10px] font-bold">
+                                          {cp.code}
+                                        </span>
+                                        <span className="text-xs font-bold text-slate-900">
+                                          {cp.title}
+                                        </span>
+                                        {scoreMeta ? (
+                                          <span
+                                            className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${scoreMeta.badgeBg}`}
+                                          >
+                                            {scoreMeta.label}
+                                          </span>
+                                        ) : (
+                                          <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-100 text-slate-500 border border-slate-200">
+                                            Not Evaluated
+                                          </span>
+                                        )}
+                                        {alreadyInCap && (
+                                          <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-100 text-indigo-700 border border-indigo-200">
+                                            In CAP
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <p className="text-[11px] text-slate-600 line-clamp-2">
+                                        <strong className="text-slate-700">Audit Comment: </strong>
+                                        {cp.notes?.trim() ? cp.notes.trim() : 'No audit comment recorded'}
+                                      </p>
+                                    </div>
+
+                                    {isSelected && (
+                                      <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-bold shrink-0 flex items-center gap-1">
+                                        <Check className="w-3 h-3" /> Selected
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+
+                  {selectedCheckpointRef && (
+                    <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold">Selected: </span>
+                        <span className="font-mono font-bold">[{selectedCheckpointRef.checkpointCode}]</span>{' '}
+                        <span className="font-bold">{selectedCheckpointRef.checkpointTitle}</span>{' '}
+                        <span className="text-blue-700">({selectedCheckpointRef.sectionName})</span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Section / Department
+                    </label>
+                    <select
+                      value={customSection}
+                      onChange={(e) => setCustomSection(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                    >
+                      <option value="General Quality & Compliance">General Quality &amp; Compliance</option>
+                      {report.sections.map((sec) => (
+                        <option key={sec.id} value={sec.name}>
+                          {sec.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Issue / Finding Title *
+                    </label>
+                    <input
+                      type="text"
+                      value={customTitle}
+                      onChange={(e) => setCustomTitle(e.target.value)}
+                      placeholder="e.g. Broken needle log register incomplete"
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                    />
+                  </div>
                 </div>
+              )}
+
+              {/* Common CAP Details Form */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Severity Level</label>
                   <select
@@ -384,39 +725,22 @@ export const CapView: React.FC<Props> = ({
                       const val = e.target.value as Exclude<ScoreOption, null | 'none' | 'na'>;
                       setCustomSeverity(val);
                       const days = val === 'critical' ? 2 : val === 'major' ? 14 : 30;
-                      setCustomTargetDate(new Date(Date.now() + days * 86400000).toISOString().split('T')[0]);
+                      setCustomTargetDate(
+                        new Date(Date.now() + days * 86400000).toISOString().split('T')[0]
+                      );
                     }}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none font-semibold"
                   >
                     <option value="critical">Not Accepted (Critical - 0 pts)</option>
-                    <option value="major">Below Expectation (Major - 3 pts)</option>
+                    <option value="major">Below Expectation (Major - 4 pts)</option>
                     <option value="minor">Acceptable (Minor - 7 pts)</option>
                   </select>
                 </div>
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Issue / Finding Title *</label>
-                <input
-                  type="text"
-                  value={customTitle}
-                  onChange={(e) => setCustomTitle(e.target.value)}
-                  placeholder="e.g. Broken needle log register incomplete"
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Responsible Person</label>
-                  <input
-                    type="text"
-                    value={customOwner}
-                    onChange={(e) => setCustomOwner(e.target.value)}
-                    placeholder="e.g. QA Manager"
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Target Completion Date</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Target Completion Date
+                  </label>
                   <input
                     type="date"
                     value={customTargetDate}
@@ -424,32 +748,67 @@ export const CapView: React.FC<Props> = ({
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
                   />
                 </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Responsible Person (Owner)
+                  </label>
+                  <input
+                    type="text"
+                    value={customOwner}
+                    onChange={(e) => setCustomOwner(e.target.value)}
+                    placeholder="e.g. QA Manager / Production In-Charge"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    CAP Closed Responsible Person
+                  </label>
+                  <input
+                    type="text"
+                    value={customClosedBy}
+                    onChange={(e) => setCustomClosedBy(e.target.value)}
+                    placeholder="e.g. Sabuj Mahmud (Auditor / QA)"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                  />
+                </div>
               </div>
+
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Finding Description</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Audit Comment / CAP Finding Description
+                </label>
                 <textarea
                   rows={2}
                   value={customNotes}
                   onChange={(e) => setCustomNotes(e.target.value)}
-                  placeholder="Describe the non-conformance and required corrective action..."
+                  placeholder="Audit observation & required corrective action..."
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-600 focus:outline-none"
                 />
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2 pt-2">
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowCustomModal(false)}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer hover:bg-slate-100"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleAddCustomCap}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                disabled={
+                  (issueMode === 'checkpoint' && !selectedCheckpointRef) ||
+                  (issueMode === 'custom' && !customTitle.trim())
+                }
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
               >
-                {isAdmin ? 'Issue CAP Item' : 'Create CAP Item'}
+                Issue CAP Item
               </button>
             </div>
           </div>
@@ -571,7 +930,7 @@ export const CapView: React.FC<Props> = ({
                       <strong className="text-slate-900">Original Audit Finding: </strong>
                       <span>{item.originalNotes || 'Deviation flagged during inspection.'}</span>
                     </div>
-                    {item.originalImages && item.originalImages.length > 0 && (
+                    {!item.hideOriginalImages && item.originalImages && item.originalImages.length > 0 && (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <span className="text-[10px] font-bold uppercase text-slate-500 mr-1">
                           Audit Evidence ({item.originalImages.length}):
@@ -713,46 +1072,86 @@ export const CapView: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  {/* Closure Verification Notes & After-Fix Photos */}
+                  {/* Closure Verification Notes, Closed Responsible Person & Audit-Style Capture / Add Photos */}
                   <div className="pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
-                    <div className="md:col-span-7">
-                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                        Auditor Closure / Follow-Up Verification Notes
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={item.closureNotes}
-                        onChange={(e) => handleFieldUpdate(item.id, 'closureNotes', e.target.value)}
-                        placeholder="Record follow-up inspection verification remarks before closing CAP..."
-                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                      />
+                    <div className="md:col-span-6 space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          CAP Closed Responsible Person (Verified By Name)
+                        </label>
+                        <div className="relative">
+                          <User className="w-3.5 h-3.5 text-emerald-600 absolute left-3 top-2.5 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={item.verifiedBy || ''}
+                            onChange={(e) => handleFieldUpdate(item.id, 'verifiedBy', e.target.value)}
+                            placeholder="e.g. Sabuj Mahmud / QA Head"
+                            className="w-full pl-8 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Auditor Closure / Follow-Up Verification Notes
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={item.closureNotes}
+                          onChange={(e) => handleFieldUpdate(item.id, 'closureNotes', e.target.value)}
+                          placeholder="Record follow-up inspection verification remarks before closing CAP..."
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                        />
+                      </div>
                     </div>
 
-                    <div className="md:col-span-5 space-y-1.5">
-                      <div className="flex items-center justify-between">
+                    <div className="md:col-span-6 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
                           <Images className="w-3.5 h-3.5 text-emerald-600" />
                           <span>Closure Evidence Photos ({item.closureImages?.length || 0})</span>
                         </label>
+
+                        {/* Separate Camera Capture & Gallery/Files Multi-Photo Inputs */}
                         <input
                           type="file"
-                          multiple
                           accept="image/*"
                           capture="environment"
                           ref={(el) => {
-                            fileInputRefs.current[item.id] = el;
+                            cameraInputRefs.current[item.id] = el;
                           }}
                           onChange={(e) => handleUploadClosurePhotos(item.id, e)}
                           className="hidden"
                         />
-                        <button
-                          type="button"
-                          onClick={() => fileInputRefs.current[item.id]?.click()}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                        >
-                          <Camera className="w-3.5 h-3.5" />
-                          <span>+ Closure Photo</span>
-                        </button>
+                        <input
+                          type="file"
+                          multiple
+                          accept="image/*"
+                          ref={(el) => {
+                            galleryInputRefs.current[item.id] = el;
+                          }}
+                          onChange={(e) => handleUploadClosurePhotos(item.id, e)}
+                          className="hidden"
+                        />
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => cameraInputRefs.current[item.id]?.click()}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-xs"
+                          >
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>Take Photo</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => galleryInputRefs.current[item.id]?.click()}
+                            className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Images className="w-3.5 h-3.5" />
+                            <span>+ Add Photos</span>
+                          </button>
+                        </div>
                       </div>
 
                       {item.closureImages && item.closureImages.length > 0 ? (
@@ -764,20 +1163,35 @@ export const CapView: React.FC<Props> = ({
                               index={imgIdx}
                               total={item.closureImages.length}
                               onPreview={onOpenPreviewImage}
+                              onToggleConfirm={(photoId) => handleToggleClosurePhotoConfirm(item.id, photoId)}
                               onDelete={() => handleRemoveClosurePhoto(item.id, img.id)}
-                              showActions={false}
+                              showActions={true}
                             />
                           ))}
                         </div>
                       ) : (
-                        <div
-                          onClick={() => fileInputRefs.current[item.id]?.click()}
-                          className="border border-dashed border-slate-300 hover:border-emerald-500 rounded-xl p-2.5 text-center bg-slate-50/60 hover:bg-emerald-50/40 cursor-pointer text-slate-500 hover:text-emerald-700 transition-colors"
-                        >
-                          <Camera className="w-4 h-4 mx-auto mb-1 text-slate-400" />
-                          <span className="text-[10px] font-semibold block">
-                            Tap to upload after-fix closure evidence photo
+                        <div className="border border-dashed border-slate-300 rounded-xl p-3 text-center bg-slate-50/60 space-y-2">
+                          <span className="text-[11px] font-semibold text-slate-600 block">
+                            Capture or add after-fix closure evidence photos
                           </span>
+                          <div className="flex items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => cameraInputRefs.current[item.id]?.click()}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>Capture Photo</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => galleryInputRefs.current[item.id]?.click()}
+                              className="px-3 py-1.5 rounded-lg bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Images className="w-3.5 h-3.5" />
+                              <span>Add from Gallery</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>

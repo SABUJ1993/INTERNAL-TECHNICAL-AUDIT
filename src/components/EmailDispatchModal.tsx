@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { AuditReportData } from '../types/audit';
 import { generateAuditPdfBlob } from '../utils/pdfGenerator';
+import { sanitizeAuditStatusText } from '../utils/scoring';
 
 interface Props {
   isOpen: boolean;
@@ -64,10 +65,10 @@ export const EmailDispatchModal: React.FC<Props> = ({
     `- Audit Type: ${report.factoryInfo.auditType || 'Annual Audit'}`,
     `- Audit Date: ${auditDate}`,
     `- Auditor: ${report.factoryInfo.auditorName || 'Lead Auditor'}`,
-    `- Overall Score: ${report.overallPercentage}% (${report.overallGrade})`,
+    `- Overall Score: ${report.overallPercentage}% (${sanitizeAuditStatusText(report.overallGrade)})`,
     `- Findings: ${report.totalCritical} Not Accepted | ${report.totalMajor} Below Expectation | ${report.totalMinor} Acceptable | ${report.totalNoIssue} Good`,
     ``,
-    `${report.executiveSummary || ''}`,
+    `${sanitizeAuditStatusText(report.executiveSummary)}`,
     ``,
     `Note: The PDF Audit Report (${pdfFileName || 'Audit_Report.pdf'}) has been generated and downloaded on the auditor's device. Please attach it if sending from desktop mail client.`,
     ``,

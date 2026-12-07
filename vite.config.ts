@@ -5,7 +5,7 @@ import path from 'path';
 import { defineConfig, Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const APP_VERSION = '2.12.0';
+const APP_VERSION = '2.15.0';
 const BUILD_TIME = Date.now();
 const RAW_BASE_PATH = process.env.VITE_BASE_PATH || '/';
 const BASE_PATH = RAW_BASE_PATH.endsWith('/') ? RAW_BASE_PATH : `${RAW_BASE_PATH}/`;
@@ -59,7 +59,7 @@ export default defineConfig(() => {
       versionGeneratorPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'version.json'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
           id: BASE_PATH,
           name: 'Internal Technical Audit',
@@ -96,8 +96,15 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
+          globIgnores: ['**/version.json', '**/version*.json'],
           navigateFallback: `${BASE_PATH}index.html`,
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /version\.json/],
+          runtimeCaching: [
+            {
+              urlPattern: /\/(version\.json|api\/version)/i,
+              handler: 'NetworkOnly',
+            },
+          ],
         },
         devOptions: {
           enabled: false,

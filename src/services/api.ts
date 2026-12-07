@@ -1283,6 +1283,18 @@ export function subscribeToLiveDraftStream(
         onConnectionChange?.(true);
       };
 
+      eventSource.addEventListener('app_version', (e: MessageEvent) => {
+        if (!e.data) return;
+        try {
+          const info = JSON.parse(e.data);
+          if (info && (info.version || info.buildTime)) {
+            window.dispatchEvent(new CustomEvent('ita-app-version', { detail: info }));
+          }
+        } catch {
+          // ignore malformed version payload
+        }
+      });
+
       eventSource.addEventListener('initial_state', (e: MessageEvent) => {
         if (!e.data || e.data === 'null') return;
         try {

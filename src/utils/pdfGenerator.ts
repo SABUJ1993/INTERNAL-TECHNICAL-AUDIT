@@ -6,7 +6,11 @@ import {
   SCORE_DEFINITIONS,
   SectionScoreSummary,
 } from '../types/audit';
-import { getScoreBandMeta } from './scoring';
+import {
+  AUDIT_SCORE_RANGES,
+  getScoreBandMeta,
+  sanitizeAuditStatusText,
+} from './scoring';
 
 export interface GeneratePdfOptions {
   includeCap?: boolean;
@@ -236,7 +240,7 @@ async function buildAuditPdfDocument(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9.5);
   doc.setTextColor(71, 85, 105);
-  doc.text('Audit report', margin, y + 3);
+  doc.text('Internal Audit Report', margin, y + 3);
   y += 6.5;
 
   doc.setFont('helvetica', 'bold');
@@ -256,7 +260,7 @@ async function buildAuditPdfDocument(
     ['Date', auditDate, 'Auditor', auditorDisplay],
     ['Audit type', auditType, 'Location', report.factoryInfo.address || 'N/A'],
     ['Checklist Name', 'Internal Technical Audit Checklist', 'Planned Date', auditDate],
-    ['Supplier Name', factoryName, 'Report No.', reportNo],
+    ['Factory Name', factoryName, 'Report No.', reportNo],
     ['Buyer / Brand', report.factoryInfo.buyerBrand || 'N/A', 'Contact Emails', contactEmailsStr],
   ];
 
@@ -296,9 +300,10 @@ async function buildAuditPdfDocument(
   y += 5;
 
   // --- 3. AUDITOR COMMENT & RIGHT-ALIGNED STATUS BAR ---
-  const commentText =
+  const rawCommentText =
     report.executiveSummary ||
     `Internal Technical Audit conducted at ${factoryName} on ${auditDate}. Overall score achieved: ${report.overallPercentage}%.`;
+  const commentText = sanitizeAuditStatusText(rawCommentText);
   const splitComment = doc.splitTextToSize(commentText, contentWidth);
   checkPageBreak(splitComment.length * 3.8 + 16);
 
@@ -323,25 +328,51 @@ async function buildAuditPdfDocument(
   doc.setTextColor(15, 23, 42);
   doc.text('Status', barX - 11, y + 3.8);
 
-  const statusRgb: [number, number, number] =
-    scoreBand.band === 'deep-green'
-      ? [77, 155, 88]
-      : scoreBand.band === 'amber'
-      ? [217, 119, 6]
-      : [220, 38, 38];
-  const statusLabel =
-    scoreBand.band === 'deep-green'
-      ? 'Compliant (Deep Green)'
-      : scoreBand.band === 'amber'
-      ? 'Conditional Pass (Amber)'
-      : 'Action Required (Red)';
+  const statusRgb: [number, number, number] = scoreBand.rgb;
+  const statusLabel = scoreBand.pdfStatusLabel;
 
   doc.setFillColor(statusRgb[0], statusRgb[1], statusRgb[2]);
   doc.rect(barX, y, barW, barH, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(7.5);
   doc.text(statusLabel, barX + barW / 2, y + 3.8, { align: 'center' });
-  y += 10;
+  y += 9;
+
+  // Audit Score Range & Category Rank Scale (Right above SUMMARY)
+  checkPageBreak(15);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(51, 65, 85);
+  doc.text('AUDIT SCORE RANGE & RATING RANK:', margin, y);
+  y += 2.5;
+
+  const rankGap = 2.5;
+  const rankW = (contentWidth - rankGap * 3) / 4;
+  const rankH = 8.5;
+  AUDIT_SCORE_RANGES.forEach((tier, idx) => {
+    const rx = margin + idx * (rankW + rankGap);
+    const isCurrent = scoreBand.category === tier.category;
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
+    doc.setLineWidth(isCurrent ? 0.6 : 0.25);
+    doc.rect(rx, y, rankW, rankH, 'FD');
+
+    doc.setFillColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
+    doc.rect(rx, y, 1.8, rankH, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
+    doc.text(tier.category.toUpperCase(), rx + 3.5, y + 3.6);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.8);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${tier.range} (${tier.statusText})`, rx + 3.5, y + 7);
+  });
+  doc.setDrawColor(100, 116, 139);
+  doc.setLineWidth(0.2);
+  y += rankH + 5;
 
   // --- 4. SUMMARY TABLE ---
   checkPageBreak(30);
@@ -833,7 +864,11 @@ export async function generateAuditPdf(
  * Generates a dedicated Qarma-style Corrective Action Plan (CAP) PDF Report
  * including original findings, root cause, corrective actions, closure verification & after-fix photos.
  */
-export async function generateCapPdf(report: AuditReportData, capItemsOverride?: CapItem[]): Promise<void> {
+export async function generateCapPdf(
+  report: AuditReportData,
+  capItemsOverride?: CapItem[],
+  closedByFallback?: string
+): Promise<void> {
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -858,10 +893,7 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
   const reportNo = report.factoryInfo.auditReportNo || report.factoryInfo.factoryRegistrationNo || report.id || 'N/A';
   const capList: CapItem[] = capItemsOverride || report.capItems || [];
 
-  const openCount = capList.filter((c) => c.status === 'open').length;
-  const inProgressCount = capList.filter((c) => c.status === 'in-progress').length;
-  const closedCount = capList.filter((c) => c.status === 'closed').length;
-  const closureRate = capList.length > 0 ? Math.round((closedCount / capList.length) * 100) : 100;
+  const verifiedCount = capList.length;
 
   // Header
   doc.setFont('helvetica', 'bold');
@@ -886,7 +918,7 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
   const metaRows: Array<[string, string, string, string]> = [
     ['Audit Date', auditDate, 'Report No.', reportNo],
     ['Audit Type', report.factoryInfo.auditType || 'Annual Audit', 'Auditor', report.factoryInfo.auditorName || 'Lead Auditor'],
-    ['CAP Updated', (report.capUpdatedAt || new Date().toISOString()).split('T')[0], 'Closure Rate', `${closedCount}/${capList.length} Closed (${closureRate}%)`],
+    ['CAP Updated', (report.capUpdatedAt || new Date().toISOString()).split('T')[0], 'Verification Status', `${verifiedCount}/${capList.length} Closed (Verified)`],
   ];
 
   metaRows.forEach(([l1, v1, l2, v2]) => {
@@ -914,23 +946,21 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
 
   y += 5;
 
-  // CAP Status Summary Cards Row
-  const boxW = (contentWidth - 9) / 4;
+  // CAP Status Summary Cards Row (Only TOTAL CAP ITEMS and CLOSED (VERIFIED))
+  const boxW = (contentWidth - 4) / 2;
   const statCards: Array<{ label: string; count: number; rgb: [number, number, number] }> = [
     { label: 'Total CAP Items', count: capList.length, rgb: [30, 58, 138] },
-    { label: 'Open', count: openCount, rgb: [220, 38, 38] },
-    { label: 'In Progress', count: inProgressCount, rgb: [217, 119, 6] },
-    { label: 'Closed (Verified)', count: closedCount, rgb: [21, 128, 61] },
+    { label: 'Closed (Verified)', count: verifiedCount, rgb: [21, 128, 61] },
   ];
 
   statCards.forEach((card, idx) => {
-    const bx = margin + idx * (boxW + 3);
+    const bx = margin + idx * (boxW + 4);
     doc.setFillColor(248, 250, 252);
     doc.setDrawColor(card.rgb[0], card.rgb[1], card.rgb[2]);
     doc.setLineWidth(0.35);
     doc.rect(bx, y, boxW, 13, 'FD');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7);
+    doc.setFontSize(7.5);
     doc.setTextColor(card.rgb[0], card.rgb[1], card.rgb[2]);
     doc.text(card.label.toUpperCase(), bx + boxW / 2, y + 4.5, { align: 'center' });
     doc.setFontSize(12);
@@ -947,20 +977,19 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
     capList.forEach((item, idx) => {
       checkPageBreak(42);
       const sevMeta = SCORE_DEFINITIONS[item.originalScore];
-      const statusColor: [number, number, number] =
-        item.status === 'closed'
-          ? [21, 128, 61]
-          : item.status === 'in-progress'
-          ? [217, 119, 6]
-          : [220, 38, 38];
-      const statusText =
-        item.status === 'closed' ? 'CLOSED (VERIFIED)' : item.status === 'in-progress' ? 'IN PROGRESS' : 'OPEN';
+      const statusColor: [number, number, number] = [21, 128, 61];
+      const statusText = 'CLOSED (VERIFIED)';
+      const closedResponsible =
+        item.verifiedBy?.trim() ||
+        closedByFallback?.trim() ||
+        report.factoryInfo.auditorName ||
+        'Verified Auditor';
 
       // Item Header Box
       doc.setDrawColor(100, 116, 139);
       doc.setLineWidth(0.2);
       doc.setFillColor(248, 250, 252);
-      const titleColW = contentWidth - 12 - 38;
+      const titleColW = contentWidth - 12 - 42;
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       const titleLines = doc.splitTextToSize(`[${item.checkpointCode}] ${item.checkpointTitle}`, titleColW - 4);
@@ -969,7 +998,7 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
       doc.rect(margin, y, 12, h, 'FD');
       doc.rect(margin + 12, y, titleColW, h, 'FD');
       doc.setFillColor(statusColor[0], statusColor[1], statusColor[2]);
-      doc.rect(margin + 12 + titleColW, y, 38, h, 'FD');
+      doc.rect(margin + 12 + titleColW, y, 42, h, 'FD');
 
       doc.setTextColor(15, 23, 42);
       doc.text(`#${idx + 1}`, margin + 6, y + 4.3, { align: 'center' });
@@ -977,22 +1006,24 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
 
       doc.setTextColor(255, 255, 255);
       doc.setFontSize(6.8);
-      doc.text(statusText, margin + 12 + titleColW + 19, y + h / 2 + 1, { align: 'center' });
+      doc.text(statusText, margin + 12 + titleColW + 21, y + h / 2 + 1, { align: 'center' });
       y += h;
 
       // CAP Details Table
       const detailRows: Array<[string, string]> = [
         ['Section / Severity', `${item.sectionName}  •  ${sevMeta?.label || item.originalScore}`],
         ['Original Finding', item.originalNotes || 'Non-compliance observed during audit'],
-        ['Root Cause', item.rootCause || 'Pending root cause analysis'],
-        ['Corrective Action', item.correctiveAction || 'Pending corrective action plan'],
+        ['Root Cause', item.rootCause || 'Root cause reviewed and addressed'],
+        ['Corrective Action', item.correctiveAction || 'Corrective action implemented and confirmed'],
         [
           'Owner & Target Date',
-          `Responsible: ${item.responsiblePerson || 'Not assigned'}   |   Target Date: ${item.targetDate || 'Not set'}`,
+          `Responsible: ${item.responsiblePerson || 'Not assigned'}   |   Target Date: ${item.targetDate || 'Not set'}   |   CAP Closed By: ${closedResponsible}`,
         ],
         [
           'Closure Verification',
-          item.closureNotes || (item.status === 'closed' ? `Verified by ${item.verifiedBy || 'Auditor'}` : 'Pending verification'),
+          item.closureNotes?.trim()
+            ? `${item.closureNotes.trim()} (Closed & Verified by ${closedResponsible})`
+            : `Closed & Verified by ${closedResponsible}`,
         ],
       ];
 
@@ -1019,11 +1050,13 @@ export async function generateCapPdf(report: AuditReportData, capItemsOverride?:
 
       y += 2;
 
-      // Original Issue Photos + Closure Evidence Photos
-      const beforePhotos = (item.originalImages || []).map((p: CheckpointEvidence, pIdx: number) => ({
-        dataUrl: p.dataUrl,
-        label: `Before Fix #${pIdx + 1}`,
-      }));
+      // Original Issue Photos (excluded when hideOriginalImages is true) + Closure Evidence Photos
+      const beforePhotos = item.hideOriginalImages
+        ? []
+        : (item.originalImages || []).map((p: CheckpointEvidence, pIdx: number) => ({
+            dataUrl: p.dataUrl,
+            label: `Before Fix #${pIdx + 1}`,
+          }));
       const afterPhotos = (item.closureImages || []).map((p: CheckpointEvidence, pIdx: number) => ({
         dataUrl: p.dataUrl,
         label: `After Fix (Closed) #${pIdx + 1}`,

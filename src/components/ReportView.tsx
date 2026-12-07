@@ -34,7 +34,11 @@ import {
   ScoreOption,
 } from '../types/audit';
 import { generateAuditPdf } from '../utils/pdfGenerator';
-import { getScoreBandMeta } from '../utils/scoring';
+import {
+  AUDIT_SCORE_RANGES,
+  getScoreBandMeta,
+  sanitizeAuditStatusText,
+} from '../utils/scoring';
 import { isAuditorAdmin } from '../services/firebase';
 
 interface Props {
@@ -82,7 +86,7 @@ export const ReportView: React.FC<Props> = ({
 
   // Admin inline Executive Summary editor state
   const [isEditingSummary, setIsEditingSummary] = useState(false);
-  const [summaryDraft, setSummaryDraft] = useState(report.executiveSummary || '');
+  const [summaryDraft, setSummaryDraft] = useState(sanitizeAuditStatusText(report.executiveSummary));
 
   // Admin Add Finding modal state
   const [showAddFindingModal, setShowAddFindingModal] = useState(false);
@@ -504,11 +508,7 @@ export const ReportView: React.FC<Props> = ({
                   <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
                 )}
                 <h2 className="text-lg font-black text-slate-900">
-                  {scoreBand.band === 'deep-green'
-                    ? 'Audit Status: Quality Compliant (Deep Green ≥80%)'
-                    : scoreBand.band === 'amber'
-                    ? 'Audit Status: Conditional Pass (Amber Mark 60% - 79.99%)'
-                    : 'Audit Status: Non-Compliant (Red Mark <50% or Critical Issue)'}
+                  {scoreBand.statusHeadline}
                 </h2>
               </div>
               {isAdmin && isEditingSummary ? (
@@ -530,7 +530,7 @@ export const ReportView: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setSummaryDraft(report.executiveSummary || '');
+                        setSummaryDraft(sanitizeAuditStatusText(report.executiveSummary));
                         setIsEditingSummary(false);
                       }}
                       className="px-3 py-1 rounded-lg bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
@@ -542,13 +542,13 @@ export const ReportView: React.FC<Props> = ({
               ) : (
                 <div className="mt-1 flex items-start justify-between gap-2">
                   <p className="text-xs text-slate-600 leading-relaxed flex-1">
-                    {report.executiveSummary}
+                    {sanitizeAuditStatusText(report.executiveSummary)}
                   </p>
                   {isAdmin && onUpdateReportFields && (
                     <button
                       type="button"
                       onClick={() => {
-                        setSummaryDraft(report.executiveSummary || '');
+                        setSummaryDraft(sanitizeAuditStatusText(report.executiveSummary));
                         setIsEditingSummary(true);
                       }}
                       className="px-2 py-1 rounded-lg bg-white/80 hover:bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
@@ -601,6 +601,45 @@ export const ReportView: React.FC<Props> = ({
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* AUDIT SCORE RANGE & CATEGORY RANK (Placed right above SUMMARY) */}
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+            Audit Score Range &amp; Rating Rank
+          </span>
+          <span className="text-[11px] font-semibold text-slate-500">
+            Current Category:{' '}
+            <strong className={scoreBand.textClass}>
+              {scoreBand.category} ({scoreBand.rangeLabel})
+            </strong>
+          </span>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {AUDIT_SCORE_RANGES.map((tier) => {
+            const isCurrent = scoreBand.category === tier.category;
+            return (
+              <div
+                key={tier.category}
+                className={`px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 transition-all ${
+                  tier.badgeClass
+                } ${isCurrent ? 'ring-2 ring-slate-900 shadow-xs font-bold' : 'opacity-85'}`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${tier.dotClass}`} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-black truncate">{tier.category}</div>
+                    <div className="text-[11px] font-bold opacity-85">{tier.range}</div>
+                  </div>
+                </div>
+                <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-white/75 shrink-0">
+                  {isCurrent ? 'Active' : tier.statusText}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </div>
 
