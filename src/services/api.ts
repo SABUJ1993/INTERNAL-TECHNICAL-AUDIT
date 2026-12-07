@@ -1,4 +1,4 @@
-import { AuditReportData, AuditorUser } from '../types/audit';
+import { AuditReportData, AuditorUser, CapItem, CapSharePayload, CheckpointEvidence } from '../types/audit';
 import {
   saveDraftToIndexedDB,
   loadDraftFromIndexedDB,
@@ -31,6 +31,9 @@ import {
   FIRESTORE_UPGRADE_URL,
   ADMIN_EMAIL,
   isAuditorAdmin,
+  saveCapShareToFirestore,
+  fetchCapShareFromFirestore,
+  submitAuditeeCapUpdatesToFirestore,
 } from './firebase';
 export type { CloudSyncState, CloudSyncStatus } from './firebase';
 
@@ -1387,4 +1390,147 @@ export function subscribeToLiveDraftStream(
       eventSource = null;
     }
   };
+}
+
+// ==========================================
+// SHAREABLE CAP CLOSURE LINK API
+// ==========================================
+
+export async function createCapClosureShareLink(params: {
+  report: AuditReportData;
+  selectedCapItems: CapItem[];
+  allowAuditPhotos: boolean;
+  noteForAuditee?: string;
+  selectedSectionIds?: string[];
+}): Promise<{ shareId: string; url: string; payload: CapSharePayload }> {
+  const { report, selectedCapItems, allowAuditPhotos, noteForAuditee, selectedSectionIds } = params;
+  const nowIso = new Date().toISOString();
+  const shareId = `cap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // Build checkpoint lookup map from report.sections for audit comments & optional photos
+  const cpMap = new Map<string, { notes?: string; images: CheckpointEvidence[] }>();
+  (report.sections || []).forEach((sec) => {
+    (sec.checkpoints || []).forEach((cp) => {
+      cpMap.set(cp.id, { notes: cp.notes, images: cp.images || [] });
+    });
+  });
+
+  const preparedItems: CapItem[] = selectedCapItems.map((item) => {
+    const cpRef = cpMap.get(item.checkpointId);
+    const rawOrigPhotos =
+      item.originalImages && item.originalImages.length > 0 ? item.originalImages : cpRef?.images || [];
+    return {
+      ...item,
+      originalNotes: item.originalNotes?.trim() || cpRef?.notes?.trim() || '',
+      originalImages: allowAuditPhotos ? rawOrigPhotos : [],
+      hideOriginalImages: !allowAuditPhotos,
+    };
+  });
+
+  const recipients = Array.from(
+    new Set(
+      [
+        ...(report.factoryInfo.contactEmails || []),
+        ...(report.factoryInfo.contactEmail ? report.factoryInfo.contactEmail.split(/[,;\s]+/) : []),
+      ]
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+
+  const payload: CapSharePayload = {
+    shareId,
+    auditId: report.id,
+    factoryName: report.factoryInfo.name || 'Factory',
+    reportNo: report.factoryInfo.auditReportNo || report.id,
+    auditDate: report.factoryInfo.auditDate || nowIso.split('T')[0],
+    auditType: report.factoryInfo.auditType || 'Annual Audit',
+    auditorName: report.factoryInfo.auditorName || 'Lead Auditor',
+    auditorEmail: report.auditorEmail || getCurrentUser()?.email?.toLowerCase(),
+    contactEmails: recipients,
+    allowAuditPhotos,
+    selectedSectionIds,
+    selectedCapIds: preparedItems.map((c) => c.id),
+    noteForAuditee: noteForAuditee?.trim() || '',
+    capItems: preparedItems,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Persist to Firestore & Express backend in parallel
+  await Promise.allSettled([
+    saveCapShareToFirestore(payload),
+    (async () => {
+      if (await isBackendServerAvailable()) {
+        await fetch('/api/cap-shares', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
+    })(),
+  ]);
+
+  const base = import.meta.env.BASE_URL || '/';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  const url = `${window.location.origin}${normalizedBase}?capClose=${encodeURIComponent(shareId)}`;
+
+  return { shareId, url, payload };
+}
+
+export async function fetchCapClosureShare(shareId: string): Promise<CapSharePayload | null> {
+  if (!shareId) return null;
+
+  const [cloudRes, serverRes] = await Promise.allSettled([
+    fetchCapShareFromFirestore(shareId),
+    (async () => {
+      if (!(await isBackendServerAvailable())) return null;
+      const res = await fetch(`/api/cap-shares/${encodeURIComponent(shareId)}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as CapSharePayload;
+    })(),
+  ]);
+
+  const cloudData = cloudRes.status === 'fulfilled' ? cloudRes.value : null;
+  const serverData = serverRes.status === 'fulfilled' ? serverRes.value : null;
+
+  if (cloudData && serverData) {
+    const cloudTs = new Date(cloudData.updatedAt || 0).getTime();
+    const serverTs = new Date(serverData.updatedAt || 0).getTime();
+    return cloudTs >= serverTs ? cloudData : serverData;
+  }
+  return cloudData || serverData || null;
+}
+
+export async function submitAuditeeCapClosure(sharePayload: CapSharePayload): Promise<CapSharePayload> {
+  const nowIso = new Date().toISOString();
+  const updated: CapSharePayload = {
+    ...sharePayload,
+    submittedByAuditee: true,
+    auditeeSubmittedAt: nowIso,
+    updatedAt: nowIso,
+    capItems: sharePayload.capItems.map((c) => ({
+      ...c,
+      auditeeSubmittedAt: nowIso,
+      auditeeSubmittedBy: c.verifiedBy || c.responsiblePerson || 'Factory Representative',
+      closedAt: c.status === 'closed' ? c.closedAt || nowIso : undefined,
+    })),
+  };
+
+  await Promise.allSettled([
+    submitAuditeeCapUpdatesToFirestore(updated),
+    (async () => {
+      if (await isBackendServerAvailable()) {
+        await fetch(`/api/cap-shares/${encodeURIComponent(updated.shareId)}/submit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        });
+      }
+    })(),
+  ]);
+
+  return updated;
 }

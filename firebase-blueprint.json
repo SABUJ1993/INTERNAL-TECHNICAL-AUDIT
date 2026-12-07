@@ -94,6 +94,38 @@
         }
       },
       "required": ["photoId", "dataUrl"]
+    },
+    "capShare": {
+      "title": "CAP Closure Share Link",
+      "description": "Shareable CAP closure record allowing auditees to submit RCA, corrective actions, and closure photos via link",
+      "type": "object",
+      "properties": {
+        "shareId": {
+          "type": "string",
+          "description": "Unique CAP share token"
+        },
+        "auditId": {
+          "type": "string",
+          "description": "Linked parent audit report ID"
+        },
+        "factoryName": {
+          "type": "string",
+          "description": "Factory name"
+        },
+        "allowAuditPhotos": {
+          "type": "boolean",
+          "description": "Whether the auditor permitted displaying original audit photos in the shared CAP link"
+        },
+        "capItems": {
+          "type": "array",
+          "description": "Shared CAP items and factory closure responses"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of latest share or submission"
+        }
+      },
+      "required": ["shareId", "auditId", "capItems"]
     }
   },
   "firestore": {
@@ -108,6 +140,10 @@
     "/draft_photos/{photoId}": {
       "schema": "draftPhoto",
       "description": "Individual inspection photos synced across mobile and PC"
+    },
+    "/cap_shares/{shareId}": {
+      "schema": "capShare",
+      "description": "Shareable CAP closure links sent to auditees/factories"
     }
   }
 }

@@ -67,6 +67,7 @@ import { DeviceSimulatorWrapper } from './components/DeviceSimulatorWrapper';
 import { ShareAppModal } from './components/ShareAppModal';
 import { PhotoActionModal, PhotoLocation } from './components/PhotoActionModal';
 import { EmailDispatchModal } from './components/EmailDispatchModal';
+import { PublicCapClosureView } from './components/PublicCapClosureView';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { UpdateNotificationToast } from './components/UpdateNotificationToast';
 
@@ -116,6 +117,10 @@ function normalizeAuditSections(rawSections: AuditSection[]): AuditSection[] {
 }
 
 export default function App() {
+  const [capShareId, setCapShareId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('capClose');
+  });
   const [currentUser, setCurrentUser] = useState<AuditorUser | null>(() => getCurrentUser());
   const [currentTab, setCurrentTab] = useState<AppTab>(() => {
     const user = getCurrentUser();
@@ -1744,6 +1749,32 @@ export default function App() {
     }, 350);
     setTransientSyncMessage('All Data Cleared & Reset', 2500);
   };
+
+  // Public Factory CAP Closure Portal mode (?capClose=<shareId>)
+  if (capShareId) {
+    return (
+      <>
+        <PublicCapClosureView
+          shareId={capShareId}
+          onExitToLogin={() => {
+            setCapShareId(null);
+            if (typeof window !== 'undefined') {
+              const url = new URL(window.location.href);
+              url.searchParams.delete('capClose');
+              window.history.replaceState({}, '', url.toString());
+            }
+          }}
+        />
+        <UpdateNotificationToast
+          updateAvailable={updateAvailable}
+          newVersion={newVersion}
+          isUpdating={isUpdating}
+          onApplyUpdate={applyUpdate}
+          onDismiss={dismissUpdate}
+        />
+      </>
+    );
+  }
 
   // If not authenticated, render Login Screen with Update Toast
   if (!currentUser) {

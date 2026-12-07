@@ -221,6 +221,29 @@ export interface CapItem {
   issuedBy?: string;
   issuedAt?: string;
   hideOriginalImages?: boolean;
+  auditeeSubmittedAt?: string;
+  auditeeSubmittedBy?: string;
+}
+
+export interface CapSharePayload {
+  shareId: string;
+  auditId: string;
+  factoryName: string;
+  reportNo: string;
+  auditDate: string;
+  auditType: string;
+  auditorName: string;
+  auditorEmail?: string;
+  contactEmails?: string[];
+  allowAuditPhotos: boolean;
+  selectedSectionIds?: string[];
+  selectedCapIds?: string[];
+  noteForAuditee?: string;
+  capItems: CapItem[];
+  createdAt: string;
+  updatedAt: string;
+  submittedByAuditee?: boolean;
+  auditeeSubmittedAt?: string;
 }
 
 export interface AuditorUser {

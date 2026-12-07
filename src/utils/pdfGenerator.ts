@@ -8,6 +8,7 @@ import {
 } from '../types/audit';
 import {
   AUDIT_SCORE_RANGES,
+  getPdfScoreStatusLabel,
   getScoreBandMeta,
   sanitizeAuditStatusText,
 } from './scoring';
@@ -15,6 +16,11 @@ import {
 export interface GeneratePdfOptions {
   includeCap?: boolean;
   selectedCapSectionIds?: string[];
+}
+
+export interface GenerateCapPdfOptions {
+  includeOriginalAuditPhotos?: boolean;
+  selectedScopeLabel?: string;
 }
 
 interface BuiltPdfResult {
@@ -329,50 +335,50 @@ async function buildAuditPdfDocument(
   doc.text('Status', barX - 11, y + 3.8);
 
   const statusRgb: [number, number, number] = scoreBand.rgb;
-  const statusLabel = scoreBand.pdfStatusLabel;
+  const statusLabel = getPdfScoreStatusLabel(report.overallPercentage, report.totalCritical);
 
   doc.setFillColor(statusRgb[0], statusRgb[1], statusRgb[2]);
   doc.rect(barX, y, barW, barH, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(7.5);
   doc.text(statusLabel, barX + barW / 2, y + 3.8, { align: 'center' });
-  y += 9;
+  y += 8;
 
-  // Audit Score Range & Category Rank Scale (Right above SUMMARY)
-  checkPageBreak(15);
+  // Compact Audit Score Range & Category Rank Scale (Right above SUMMARY)
+  checkPageBreak(11);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.setTextColor(51, 65, 85);
+  doc.setFontSize(6.5);
+  doc.setTextColor(71, 85, 105);
   doc.text('AUDIT SCORE RANGE & RATING RANK:', margin, y);
-  y += 2.5;
+  y += 1.8;
 
-  const rankGap = 2.5;
+  const rankGap = 2;
   const rankW = (contentWidth - rankGap * 3) / 4;
-  const rankH = 8.5;
+  const rankH = 5.8;
   AUDIT_SCORE_RANGES.forEach((tier, idx) => {
     const rx = margin + idx * (rankW + rankGap);
     const isCurrent = scoreBand.category === tier.category;
     doc.setFillColor(248, 250, 252);
     doc.setDrawColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
-    doc.setLineWidth(isCurrent ? 0.6 : 0.25);
+    doc.setLineWidth(isCurrent ? 0.5 : 0.2);
     doc.rect(rx, y, rankW, rankH, 'FD');
 
     doc.setFillColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
-    doc.rect(rx, y, 1.8, rankH, 'F');
+    doc.rect(rx, y, 1.2, rankH, 'F');
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7);
+    doc.setFontSize(5.8);
     doc.setTextColor(tier.rgb[0], tier.rgb[1], tier.rgb[2]);
-    doc.text(tier.category.toUpperCase(), rx + 3.5, y + 3.6);
+    doc.text(tier.category.toUpperCase(), rx + 2.4, y + 2.4);
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.8);
-    doc.setTextColor(15, 23, 42);
-    doc.text(`${tier.range} (${tier.statusText})`, rx + 3.5, y + 7);
+    doc.setFontSize(5.4);
+    doc.setTextColor(30, 41, 59);
+    doc.text(`${tier.range} (${tier.statusText})`, rx + 2.4, y + 4.9);
   });
   doc.setDrawColor(100, 116, 139);
   doc.setLineWidth(0.2);
-  y += rankH + 5;
+  y += rankH + 4;
 
   // --- 4. SUMMARY TABLE ---
   checkPageBreak(30);
@@ -867,7 +873,8 @@ export async function generateAuditPdf(
 export async function generateCapPdf(
   report: AuditReportData,
   capItemsOverride?: CapItem[],
-  closedByFallback?: string
+  closedByFallback?: string,
+  options?: GenerateCapPdfOptions
 ): Promise<void> {
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -892,6 +899,15 @@ export async function generateCapPdf(
   const auditDate = report.factoryInfo.auditDate || new Date().toISOString().split('T')[0];
   const reportNo = report.factoryInfo.auditReportNo || report.factoryInfo.factoryRegistrationNo || report.id || 'N/A';
   const capList: CapItem[] = capItemsOverride || report.capItems || [];
+  const includeOriginalAuditPhotos = Boolean(options?.includeOriginalAuditPhotos);
+
+  // Build map from checkpointId -> checkpoint notes & audit photos for fallback lookup
+  const cpMap = new Map<string, { notes?: string; images: CheckpointEvidence[] }>();
+  (report.sections || []).forEach((sec) => {
+    (sec.checkpoints || []).forEach((cp) => {
+      cpMap.set(cp.id, { notes: cp.notes, images: cp.images || [] });
+    });
+  });
 
   const verifiedCount = capList.length;
 
@@ -918,7 +934,12 @@ export async function generateCapPdf(
   const metaRows: Array<[string, string, string, string]> = [
     ['Audit Date', auditDate, 'Report No.', reportNo],
     ['Audit Type', report.factoryInfo.auditType || 'Annual Audit', 'Auditor', report.factoryInfo.auditorName || 'Lead Auditor'],
-    ['CAP Updated', (report.capUpdatedAt || new Date().toISOString()).split('T')[0], 'Verification Status', `${verifiedCount}/${capList.length} Closed (Verified)`],
+    [
+      'CAP Scope',
+      options?.selectedScopeLabel || `${capList.length} Selected Point(s)`,
+      'Verification Status',
+      `${verifiedCount}/${capList.length} Closed (Verified)`,
+    ],
   ];
 
   metaRows.forEach(([l1, v1, l2, v2]) => {
@@ -939,8 +960,8 @@ export async function generateCapPdf(
 
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(15, 23, 42);
-    doc.text(v1, margin + c1 + 2, y + 3.9);
-    doc.text(v2, margin + c1 + c2 + c3 + 2, y + 3.9);
+    doc.text(v1.slice(0, 36), margin + c1 + 2, y + 3.9);
+    doc.text(v2.slice(0, 34), margin + c1 + c2 + c3 + 2, y + 3.9);
     y += 5.8;
   });
 
@@ -972,7 +993,7 @@ export async function generateCapPdf(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(21, 128, 61);
-    doc.text('No Corrective Action Plan (CAP) items found for this audit.', margin, y + 6);
+    doc.text('No Corrective Action Plan (CAP) items found for the selected scope.', margin, y + 6);
   } else {
     capList.forEach((item, idx) => {
       checkPageBreak(42);
@@ -984,6 +1005,10 @@ export async function generateCapPdf(
         closedByFallback?.trim() ||
         report.factoryInfo.auditorName ||
         'Verified Auditor';
+
+      const cpRef = cpMap.get(item.checkpointId);
+      const auditComment =
+        item.originalNotes?.trim() || cpRef?.notes?.trim() || 'Non-compliance observed during audit';
 
       // Item Header Box
       doc.setDrawColor(100, 116, 139);
@@ -1009,10 +1034,10 @@ export async function generateCapPdf(
       doc.text(statusText, margin + 12 + titleColW + 21, y + h / 2 + 1, { align: 'center' });
       y += h;
 
-      // CAP Details Table
+      // CAP Details Table (Always includes Audit Comments)
       const detailRows: Array<[string, string]> = [
-        ['Section / Severity', `${item.sectionName}  •  ${sevMeta?.label || item.originalScore}`],
-        ['Original Finding', item.originalNotes || 'Non-compliance observed during audit'],
+        ['Section / Rating', `${item.sectionName}  •  ${sevMeta?.label || item.originalScore}`],
+        ['Audit Comment', auditComment],
         ['Root Cause', item.rootCause || 'Root cause reviewed and addressed'],
         ['Corrective Action', item.correctiveAction || 'Corrective action implemented and confirmed'],
         [
@@ -1050,13 +1075,17 @@ export async function generateCapPdf(
 
       y += 2;
 
-      // Original Issue Photos (excluded when hideOriginalImages is true) + Closure Evidence Photos
-      const beforePhotos = item.hideOriginalImages
-        ? []
-        : (item.originalImages || []).map((p: CheckpointEvidence, pIdx: number) => ({
+      // Original Audit Photos: included ONLY when auditor explicitly grants permission
+      const sourceAuditPhotos =
+        item.originalImages && item.originalImages.length > 0
+          ? item.originalImages
+          : cpRef?.images || [];
+      const beforePhotos = includeOriginalAuditPhotos
+        ? sourceAuditPhotos.map((p: CheckpointEvidence, pIdx: number) => ({
             dataUrl: p.dataUrl,
-            label: `Before Fix #${pIdx + 1}`,
-          }));
+            label: `Audit Photo #${pIdx + 1}`,
+          }))
+        : [];
       const afterPhotos = (item.closureImages || []).map((p: CheckpointEvidence, pIdx: number) => ({
         dataUrl: p.dataUrl,
         label: `After Fix (Closed) #${pIdx + 1}`,

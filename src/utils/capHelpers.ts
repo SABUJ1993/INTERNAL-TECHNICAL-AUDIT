@@ -1,8 +1,10 @@
 import { AuditReportData, CapItem } from '../types/audit';
 
 /**
- * Generates or synchronizes CAP items from an AuditReportData's non-conformances
- * while preserving any existing CAP root-cause, corrective actions, closure status, and closure photos.
+ * Generates or synchronizes CAP items from an AuditReportData:
+ * - Auto-opens CAP ONLY for "Not Accepted" (critical, 0 pts) and "Below Expectation" (major, 3 pts).
+ * - "Acceptable" (minor, 7 pts) and "Good" (none, 10 pts) do NOT auto-open CAP;
+ *   auditors can manually open CAP on any Acceptable or Good point via "Issue New CAP".
  */
 export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
   const dismissedSet = new Set<string>(report.dismissedCapIds || []);
@@ -16,7 +18,7 @@ export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
 
   report.sections.forEach((sec) => {
     sec.checkpoints.forEach((cp) => {
-      if (cp.score === 'critical' || cp.score === 'major' || cp.score === 'minor') {
+      if (cp.score === 'critical' || cp.score === 'major') {
         if (dismissedSet.has(cp.id) || dismissedSet.has(`cap-${cp.id}`)) {
           return;
         }
@@ -39,7 +41,7 @@ export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
               : existing.originalImages || [],
           });
         } else {
-          const defaultDays = cp.score === 'critical' ? 2 : cp.score === 'major' ? 14 : 30;
+          const defaultDays = cp.score === 'critical' ? 2 : 14;
           const targetDate = new Date(Date.now() + defaultDays * 86400000).toISOString().split('T')[0];
           derived.push({
             id: `cap-${cp.id}`,
@@ -64,7 +66,7 @@ export function buildCapItemsFromReport(report: AuditReportData): CapItem[] {
     });
   });
 
-  // Also preserve any manually-issued / custom CAP items (including CAPs issued on Good/N/A/Unscored checkpoints)
+  // Preserve any manually-issued / custom CAP items (including manual CAPs on Good or Acceptable checkpoints)
   (report.capItems || []).forEach((item) => {
     const key = item.checkpointId || item.id;
     const isManualOrCustom =

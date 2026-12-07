@@ -74,6 +74,21 @@ export function sanitizeAuditStatusText(text?: string | null): string {
     .replace(/\bConditional\s+/gi, '');
 }
 
+export function getPdfScoreStatusLabel(percentage: number, criticalCount: number = 0): string {
+  const scoreText = `${Number(percentage || 0).toFixed(1)}%`;
+  if (criticalCount > 0) {
+    return `Not Accepted (${scoreText} - Critical)`;
+  } else if (percentage < 40) {
+    return `Not Accepted (${scoreText})`;
+  } else if (percentage < 60) {
+    return `Below Expectation (${scoreText})`;
+  } else if (percentage < 80) {
+    return `Pass - Acceptable (${scoreText})`;
+  } else {
+    return `Pass - Good (${scoreText})`;
+  }
+}
+
 export function getScoreBandMeta(percentage: number, criticalCount: number = 0): ScoreBandMeta {
   if (criticalCount > 0) {
     return {

@@ -16,7 +16,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { getStorage, ref, uploadString, getDownloadURL } from 'firebase/storage';
-import { AuditReportData, AuditSection, CheckpointEvidence } from '../types/audit';
+import { AuditReportData, AuditSection, CapItem, CapSharePayload, CheckpointEvidence } from '../types/audit';
 import { DEFAULT_AUDIT_SECTIONS } from '../data/defaultCheckpoints';
 import { getCachedCloudPhotoFromIDB, saveCloudPhotoToIDB } from './storageDb';
 import appletConfig from '../../firebase-applet-config.json';
@@ -329,6 +329,7 @@ const DEFAULT_DRAFT_DOC_ID = 'global_active_draft';
 const AUDITS_COLLECTION = 'audit_reports';
 const USERS_COLLECTION = 'auditor_users';
 const RESET_OTP_COLLECTION = 'password_reset_otps';
+const CAP_SHARES_COLLECTION = 'cap_shares';
 
 export const ADMIN_EMAIL = 'quality.bd.eng@gmail.com';
 const CLOUD_PHOTO_PREFIX = 'cloud-photo:';
@@ -1579,4 +1580,135 @@ export async function firestoreResetUserPassword(
 
   await deleteDoc(resetRef);
   return true;
+}
+
+/**
+ * Saves a shareable CAP closure link payload to Firestore (`cap_shares/{shareId}`).
+ * Offloads photos automatically so link generation stays lightweight and reliable.
+ */
+export async function saveCapShareToFirestore(share: CapSharePayload): Promise<boolean> {
+  await ensureQuotaStatusHydrated();
+  if (!db || isFirestoreWritePaused()) return false;
+  const path = `${CAP_SHARES_COLLECTION}/${share.shareId}`;
+  try {
+    const docRef = doc(db, CAP_SHARES_COLLECTION, share.shareId);
+    const approxSize = JSON.stringify(share).length;
+    const payloadToSave =
+      approxSize > 180000
+        ? await offloadPayloadPhotos(`capshare_${share.shareId}`, share, share.auditorEmail)
+        : share;
+    if (isFirestoreWritePaused() || !db) return false;
+    await withTimeout(setDoc(docRef, sanitizeForFirestore(payloadToSave)), 10000, 'Save CAP share timeout');
+    return true;
+  } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
+    logFirestoreError(err, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+/**
+ * Fetches a shared CAP closure payload from Firestore by shareId and hydrates any offloaded photos.
+ */
+export async function fetchCapShareFromFirestore(shareId: string): Promise<CapSharePayload | null> {
+  if (!db || !shareId) return null;
+  const path = `${CAP_SHARES_COLLECTION}/${shareId}`;
+  try {
+    const docRef = doc(db, CAP_SHARES_COLLECTION, shareId);
+    let snap;
+    try {
+      snap = await withTimeout(getDocFromServer(docRef), 6000, 'Fetch CAP share timeout');
+    } catch {
+      snap = await getDoc(docRef);
+    }
+    if (!snap.exists()) return null;
+    const data = snap.data() as CapSharePayload;
+    return await hydratePayloadPhotos(data);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
+    logFirestoreError(err, OperationType.GET, path);
+    return null;
+  }
+}
+
+/**
+ * Merges auditee-submitted CAP responses into the parent audit_reports document in Firestore
+ * and updates the cap_shares document.
+ */
+export async function submitAuditeeCapUpdatesToFirestore(share: CapSharePayload): Promise<boolean> {
+  const savedShare = await saveCapShareToFirestore(share);
+  if (!db || !share.auditId || isFirestoreWritePaused()) return savedShare;
+
+  const auditPath = `${AUDITS_COLLECTION}/${share.auditId}`;
+  try {
+    const auditRef = doc(db, AUDITS_COLLECTION, share.auditId);
+    const snap = await withTimeout(getDoc(auditRef), 6000, 'Read parent audit for CAP merge timeout');
+    if (snap.exists()) {
+      const parentAudit = snap.data() as AuditReportData;
+      const incomingMap = new Map<string, CapItem>();
+      share.capItems.forEach((c) => {
+        incomingMap.set(c.id, c);
+        if (c.checkpointId) incomingMap.set(c.checkpointId, c);
+      });
+
+      const existingCaps: CapItem[] = Array.isArray(parentAudit.capItems) ? [...parentAudit.capItems] : [];
+      const mergedMap = new Map<string, CapItem>();
+      existingCaps.forEach((c) => mergedMap.set(c.id, c));
+
+      const mergedCaps = existingCaps.map((orig) => {
+        const incoming = incomingMap.get(orig.id) || incomingMap.get(orig.checkpointId);
+        if (!incoming) return orig;
+        return {
+          ...orig,
+          rootCause: incoming.rootCause,
+          correctiveAction: incoming.correctiveAction,
+          responsiblePerson: incoming.responsiblePerson,
+          targetDate: incoming.targetDate,
+          status: incoming.status,
+          closureNotes: incoming.closureNotes,
+          closureImages: incoming.closureImages || [],
+          verifiedBy: incoming.verifiedBy || orig.verifiedBy,
+          closedAt: incoming.status === 'closed' ? incoming.closedAt || new Date().toISOString() : undefined,
+          auditeeSubmittedAt: incoming.auditeeSubmittedAt || new Date().toISOString(),
+          auditeeSubmittedBy: incoming.auditeeSubmittedBy || incoming.verifiedBy,
+        };
+      });
+
+      // Also include any shared items not yet present in parentAudit.capItems
+      share.capItems.forEach((incoming) => {
+        if (!mergedMap.has(incoming.id)) {
+          const alreadyByCp = mergedCaps.some((m) => m.checkpointId === incoming.checkpointId);
+          if (!alreadyByCp) {
+            mergedCaps.push(incoming);
+          }
+        }
+      });
+
+      const updatedAudit: AuditReportData = {
+        ...parentAudit,
+        capItems: mergedCaps,
+        capUpdatedAt: new Date().toISOString(),
+      };
+
+      const approxSize = JSON.stringify(updatedAudit).length;
+      const payloadToSave =
+        approxSize > 200000
+          ? await offloadPayloadPhotos(`rep_${updatedAudit.id}`, updatedAudit, updatedAudit.auditorEmail)
+          : updatedAudit;
+      if (!isFirestoreWritePaused() && db) {
+        await withTimeout(setDoc(auditRef, sanitizeForFirestore(payloadToSave)), 10000, 'Save merged CAP audit timeout');
+      }
+    }
+    return true;
+  } catch (err) {
+    if (isQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+    }
+    logFirestoreError(err, OperationType.WRITE, auditPath);
+    return savedShare;
+  }
 }

@@ -15,6 +15,12 @@ import {
   Check,
   ShieldCheck,
   Trash2,
+  Link2,
+  Copy,
+  Mail,
+  Share2,
+  X,
+  Lock,
 } from 'lucide-react';
 import {
   AuditReportData,
@@ -30,6 +36,7 @@ import { generateCapPdf } from '../utils/pdfGenerator';
 import { optimizeAuditImageWithMeta } from '../utils/imageCompressor';
 import { EvidencePhotoThumbnail } from './EvidencePhotoThumbnail';
 import { isAuditorAdmin } from '../services/firebase';
+import { createCapClosureShareLink } from '../services/api';
 
 interface Props {
   report: AuditReportData;
@@ -67,7 +74,7 @@ export const CapView: React.FC<Props> = ({
   const [customTitle, setCustomTitle] = useState('');
   const [customNotes, setCustomNotes] = useState('');
   const [customSection, setCustomSection] = useState('General Quality & Compliance');
-  const [customSeverity, setCustomSeverity] = useState<Exclude<ScoreOption, null | 'none' | 'na'>>('major');
+  const [customSeverity, setCustomSeverity] = useState<Exclude<ScoreOption, null | 'na'>>('major');
   const [customOwner, setCustomOwner] = useState(report.factoryInfo.contactPerson || '');
   const [customClosedBy, setCustomClosedBy] = useState(
     currentUser?.name || report.factoryInfo.auditorName || ''
@@ -75,6 +82,23 @@ export const CapView: React.FC<Props> = ({
   const [customTargetDate, setCustomTargetDate] = useState(
     new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]
   );
+
+  // Selective Download CAP PDF modal state
+  const [showDownloadModal, setShowDownloadModal] = useState(false);
+  const [downloadSelectedCapIds, setDownloadSelectedCapIds] = useState<string[]>([]);
+  const [downloadIncludeAuditPhotos, setDownloadIncludeAuditPhotos] = useState(false);
+
+  // Send CAP Closure Link to Auditee modal state
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareSelectedCapIds, setShareSelectedCapIds] = useState<string[]>([]);
+  const [shareAllowAuditPhotos, setShareAllowAuditPhotos] = useState(false);
+  const [shareNoteForAuditee, setShareNoteForAuditee] = useState(
+    'Please review each CAP finding below, enter Root Cause Analysis, Corrective Action Plan, and upload after-fix closure evidence photos.'
+  );
+  const [generatingLink, setGeneratingLink] = useState(false);
+  const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
+  const [copiedShareUrl, setCopiedShareUrl] = useState(false);
+
   const cameraInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const galleryInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -178,17 +202,148 @@ export const CapView: React.FC<Props> = ({
     }
   };
 
-  const handleDownloadCapPdf = async () => {
+  // Unique sections represented in current CAP items
+  const capSectionGroups = useMemo(() => {
+    const map = new Map<string, { sectionId: string; sectionName: string; items: CapItem[] }>();
+    capItems.forEach((item) => {
+      const key = item.sectionId || item.sectionName;
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        map.set(key, {
+          sectionId: key,
+          sectionName: item.sectionName,
+          items: [item],
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [capItems]);
+
+  const openDownloadCapModal = () => {
+    setDownloadSelectedCapIds(capItems.map((c) => c.id));
+    setDownloadIncludeAuditPhotos(false);
+    setShowDownloadModal(true);
+  };
+
+  const handleConfirmDownloadCapPdf = async () => {
+    const chosen = capItems.filter((c) => downloadSelectedCapIds.includes(c.id));
+    if (chosen.length === 0) return;
+
+    const chosenSections = Array.from(new Set(chosen.map((c) => c.sectionName)));
+    const scopeLabel =
+      chosen.length === capItems.length
+        ? `All CAP Items (${chosen.length})`
+        : chosenSections.length === 1
+        ? `${chosenSections[0]} (${chosen.length} item${chosen.length > 1 ? 's' : ''})`
+        : `${chosenSections.length} Sections (${chosen.length} points)`;
+
     try {
       setDownloadingPdf(true);
       await generateCapPdf(
         report,
-        capItems,
-        currentUser?.name || report.factoryInfo.auditorName || undefined
+        chosen,
+        currentUser?.name || report.factoryInfo.auditorName || undefined,
+        {
+          includeOriginalAuditPhotos: downloadIncludeAuditPhotos,
+          selectedScopeLabel: scopeLabel,
+        }
       );
+      setShowDownloadModal(false);
     } finally {
       setDownloadingPdf(false);
     }
+  };
+
+  const openShareCapModal = () => {
+    const pendingIds = capItems.filter((c) => c.status !== 'closed').map((c) => c.id);
+    setShareSelectedCapIds(pendingIds.length > 0 ? pendingIds : capItems.map((c) => c.id));
+    setShareAllowAuditPhotos(false);
+    setGeneratedShareUrl(null);
+    setCopiedShareUrl(false);
+    setShowShareModal(true);
+  };
+
+  const handleGenerateCapLink = async () => {
+    const chosen = capItems.filter((c) => shareSelectedCapIds.includes(c.id));
+    if (chosen.length === 0) return;
+    try {
+      setGeneratingLink(true);
+      // Persist latest CAP items on parent audit first so factory submission merges cleanly
+      await commitCapChange(capItems);
+      const selectedSectionIds = Array.from(new Set(chosen.map((c) => c.sectionId)));
+      const { url } = await createCapClosureShareLink({
+        report,
+        selectedCapItems: chosen,
+        allowAuditPhotos: shareAllowAuditPhotos,
+        noteForAuditee: shareNoteForAuditee,
+        selectedSectionIds,
+      });
+      setGeneratedShareUrl(url);
+    } finally {
+      setGeneratingLink(false);
+    }
+  };
+
+  const handleCopyShareLink = () => {
+    if (!generatedShareUrl) return;
+    navigator.clipboard?.writeText(generatedShareUrl).then(() => {
+      setCopiedShareUrl(true);
+      setTimeout(() => setCopiedShareUrl(false), 2500);
+    });
+  };
+
+  const handleEmailShareLink = () => {
+    if (!generatedShareUrl) return;
+    const recipients = Array.from(
+      new Set(
+        [
+          ...(report.factoryInfo.contactEmails || []),
+          ...(report.factoryInfo.contactEmail ? report.factoryInfo.contactEmail.split(/[,;\s]+/) : []),
+        ]
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const factoryName = report.factoryInfo.name || 'Factory';
+    const reportNo = report.factoryInfo.auditReportNo || report.id;
+    const subject = `CAP Closure Request — ${factoryName} (${reportNo})`;
+    const body = [
+      `Dear Factory Management / Compliance Team,`,
+      ``,
+      `Please complete and submit the Corrective Action Plan (CAP) responses and after-fix closure evidence photos using the link below:`,
+      ``,
+      generatedShareUrl,
+      ``,
+      shareNoteForAuditee ? `Instructions: ${shareNoteForAuditee}` : '',
+      ``,
+      `Report No: ${reportNo}`,
+      `Audit Date: ${report.factoryInfo.auditDate || report.createdAt.split('T')[0]}`,
+      `Auditor: ${report.factoryInfo.auditorName || 'Lead Auditor'}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    window.location.href = `mailto:${encodeURIComponent(recipients.join(','))}?subject=${encodeURIComponent(
+      subject
+    )}&body=${encodeURIComponent(body)}`;
+  };
+
+  const handleNativeShareLink = async () => {
+    if (!generatedShareUrl) return;
+    const factoryName = report.factoryInfo.name || 'Factory';
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `CAP Closure Link — ${factoryName}`,
+          text: `Please submit CAP Root Cause, Corrective Actions & closure photos for ${factoryName}:\n${generatedShareUrl}`,
+          url: generatedShareUrl,
+        });
+        return;
+      } catch {}
+    }
+    handleCopyShareLink();
   };
 
   const openIssueCapModal = () => {
@@ -217,8 +372,10 @@ export const CapView: React.FC<Props> = ({
       checkpointCode: cp.code,
       checkpointTitle: cp.title,
     });
-    const sev: Exclude<ScoreOption, null | 'none' | 'na'> =
-      cp.score === 'critical' || cp.score === 'major' || cp.score === 'minor' ? cp.score : 'major';
+    const sev: Exclude<ScoreOption, null | 'na'> =
+      cp.score === 'critical' || cp.score === 'major' || cp.score === 'minor' || cp.score === 'none'
+        ? cp.score
+        : 'major';
     setCustomSeverity(sev);
     const days = sev === 'critical' ? 2 : sev === 'major' ? 14 : 30;
     setCustomTargetDate(new Date(Date.now() + days * 86400000).toISOString().split('T')[0]);
@@ -399,6 +556,18 @@ export const CapView: React.FC<Props> = ({
             <span>Issue New CAP</span>
           </button>
 
+          {capItems.length > 0 && (
+            <button
+              type="button"
+              onClick={openShareCapModal}
+              className="px-3.5 py-2 rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              title="Generate & send a CAP Closure link to the auditee/factory"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>Send CAP Link</span>
+            </button>
+          )}
+
           {isAdmin && openCount + inProgressCount > 0 && (
             <button
               type="button"
@@ -427,9 +596,9 @@ export const CapView: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={handleDownloadCapPdf}
-            disabled={downloadingPdf}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-extrabold shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-70"
+            onClick={openDownloadCapModal}
+            disabled={downloadingPdf || capItems.length === 0}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-extrabold shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
           >
             <Download className="w-3.5 h-3.5" />
             <span>{downloadingPdf ? 'Generating CAP PDF...' : 'Download CAP PDF'}</span>
@@ -718,11 +887,11 @@ export const CapView: React.FC<Props> = ({
               {/* Common CAP Details Form */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Severity Level</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Rating / Severity Level</label>
                   <select
                     value={customSeverity}
                     onChange={(e) => {
-                      const val = e.target.value as Exclude<ScoreOption, null | 'none' | 'na'>;
+                      const val = e.target.value as Exclude<ScoreOption, null | 'na'>;
                       setCustomSeverity(val);
                       const days = val === 'critical' ? 2 : val === 'major' ? 14 : 30;
                       setCustomTargetDate(
@@ -731,9 +900,10 @@ export const CapView: React.FC<Props> = ({
                     }}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-blue-600 focus:outline-none font-semibold"
                   >
-                    <option value="critical">Not Accepted (Critical - 0 pts)</option>
-                    <option value="major">Below Expectation (Major - 4 pts)</option>
-                    <option value="minor">Acceptable (Minor - 7 pts)</option>
+                    <option value="critical">Not Accepted (0 pts)</option>
+                    <option value="major">Below Expectation (3 pts)</option>
+                    <option value="minor">Acceptable (7 pts)</option>
+                    <option value="none">Good (10 pts)</option>
                   </select>
                 </div>
 
@@ -824,7 +994,7 @@ export const CapView: React.FC<Props> = ({
           </h3>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
             {capItems.length === 0
-              ? 'All evaluated checkpoints passed with Good (10/10) or N/A. You can still open a custom CAP item above if needed.'
+              ? 'No Below Expectation or Not Accepted findings were flagged. Good and Acceptable checkpoints do not auto-open CAP, but you can manually open a CAP on any checkpoint via Issue New CAP.'
               : 'Switch filter above to view Open, In Progress, or Closed items.'}
           </p>
         </div>
@@ -870,6 +1040,11 @@ export const CapView: React.FC<Props> = ({
                       {item.issuedBy && (
                         <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
                           Issued by {item.issuedBy}
+                        </span>
+                      )}
+                      {item.auditeeSubmittedAt && (
+                        <span className="px-2 py-0.5 rounded bg-teal-100 text-teal-800 border border-teal-200 text-[10px] font-bold">
+                          Updated via Factory Link
                         </span>
                       )}
                     </div>
@@ -1200,6 +1375,424 @@ export const CapView: React.FC<Props> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Selective CAP PDF Download Modal (By Section or Point + Comments + Permissioned Audit Photos) */}
+      {showDownloadModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  Download Selective CAP PDF
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Select specific section(s) or CAP point(s). Audit comments are always included.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDownloadModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4 flex-1">
+              {/* Quick Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-700">
+                  Selected: {downloadSelectedCapIds.length} of {capItems.length} CAP Point(s)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDownloadSelectedCapIds(capItems.map((c) => c.id))}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDownloadSelectedCapIds(
+                        capItems.filter((c) => c.status !== 'closed').map((c) => c.id)
+                      )
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold cursor-pointer"
+                  >
+                    Open / Pending Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDownloadSelectedCapIds([])}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-bold cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              {/* Section Quick Checkboxes */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold uppercase text-slate-500 block">
+                  Select by Section:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {capSectionGroups.map((grp) => {
+                    const grpIds = grp.items.map((i) => i.id);
+                    const allSelected = grpIds.every((id) => downloadSelectedCapIds.includes(id));
+                    const someSelected =
+                      !allSelected && grpIds.some((id) => downloadSelectedCapIds.includes(id));
+                    return (
+                      <button
+                        key={grp.sectionId}
+                        type="button"
+                        onClick={() => {
+                          setDownloadSelectedCapIds((prev) =>
+                            allSelected
+                              ? prev.filter((id) => !grpIds.includes(id))
+                              : Array.from(new Set([...prev, ...grpIds]))
+                          );
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer flex items-center gap-1.5 ${
+                          allSelected
+                            ? 'bg-emerald-600 text-white border-emerald-700'
+                            : someSelected
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Check className={`w-3 h-3 ${allSelected ? 'opacity-100' : 'opacity-30'}`} />
+                        <span>
+                          {grp.sectionName} ({grp.items.length})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Individual CAP Points Checklist */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold uppercase text-slate-500 block">
+                  Or Select Specific CAP Point(s):
+                </span>
+                <div className="border border-slate-200 rounded-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
+                  {capItems.map((item, idx) => {
+                    const checked = downloadSelectedCapIds.includes(item.id);
+                    const sevMeta = SCORE_DEFINITIONS[item.originalScore];
+                    return (
+                      <label
+                        key={item.id}
+                        className={`flex items-start gap-2.5 px-3 py-2.5 cursor-pointer transition-colors ${
+                          checked ? 'bg-emerald-50/50' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setDownloadSelectedCapIds((prev) =>
+                              prev.includes(item.id)
+                                ? prev.filter((id) => id !== item.id)
+                                : [...prev, item.id]
+                            )
+                          }
+                          className="mt-0.5 w-4 h-4 rounded text-emerald-600 border-slate-300"
+                        />
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-800">
+                              #{idx + 1} • {item.checkpointCode}
+                            </span>
+                            <span className="text-xs font-bold text-slate-900">
+                              {item.checkpointTitle}
+                            </span>
+                            {sevMeta && (
+                              <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${sevMeta.badgeBg}`}>
+                                {sevMeta.label}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {item.sectionName} • Comment: {item.originalNotes || 'No audit comment'}
+                          </p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Auditor Photo Permission Toggle */}
+              <label className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={downloadIncludeAuditPhotos}
+                  onChange={(e) => setDownloadIncludeAuditPhotos(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded text-blue-600 border-slate-300"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-slate-900 block">
+                    Allow Original Audit Evidence Photos in PDF
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Unchecked by default (Audit comments &amp; after-fix closure photos only). Enable to include photos captured during the audit.
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDownloadModal(false)}
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer hover:bg-slate-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDownloadCapPdf}
+                disabled={downloadingPdf || downloadSelectedCapIds.length === 0}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>
+                  {downloadingPdf
+                    ? 'Generating PDF...'
+                    : `Download CAP PDF (${downloadSelectedCapIds.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Send CAP Closure Link to Auditee Modal */}
+      {showShareModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-black text-slate-900 flex items-center gap-1.5">
+                  <Link2 className="w-4 h-4 text-cyan-700" />
+                  <span>Send CAP Closure Link to Auditee / Factory</span>
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Auditee can open this link without logging in to submit RCA, Corrective Actions &amp; closure photos.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShareModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-4 flex-1">
+              {/* Select Sections or Specific CAP Points */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-700">
+                  CAP Points Included: {shareSelectedCapIds.length} of {capItems.length}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareSelectedCapIds(capItems.map((c) => c.id));
+                      setGeneratedShareUrl(null);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareSelectedCapIds(
+                        capItems.filter((c) => c.status !== 'closed').map((c) => c.id)
+                      );
+                      setGeneratedShareUrl(null);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold cursor-pointer"
+                  >
+                    Pending Only
+                  </button>
+                </div>
+              </div>
+
+              {/* Section Quick Toggle */}
+              <div className="flex flex-wrap gap-1.5">
+                {capSectionGroups.map((grp) => {
+                  const grpIds = grp.items.map((i) => i.id);
+                  const allSelected = grpIds.every((id) => shareSelectedCapIds.includes(id));
+                  return (
+                    <button
+                      key={grp.sectionId}
+                      type="button"
+                      onClick={() => {
+                        setGeneratedShareUrl(null);
+                        setShareSelectedCapIds((prev) =>
+                          allSelected
+                            ? prev.filter((id) => !grpIds.includes(id))
+                            : Array.from(new Set([...prev, ...grpIds]))
+                        );
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                        allSelected
+                          ? 'bg-cyan-700 text-white border-cyan-800'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      {grp.sectionName} ({grp.items.length})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Point Checkboxes */}
+              <div className="border border-slate-200 rounded-xl max-h-44 overflow-y-auto divide-y divide-slate-100">
+                {capItems.map((item, idx) => {
+                  const checked = shareSelectedCapIds.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`flex items-start gap-2.5 px-3 py-2 cursor-pointer ${
+                        checked ? 'bg-cyan-50/40' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => {
+                          setGeneratedShareUrl(null);
+                          setShareSelectedCapIds((prev) =>
+                            prev.includes(item.id)
+                              ? prev.filter((id) => id !== item.id)
+                              : [...prev, item.id]
+                          );
+                        }}
+                        className="mt-0.5 w-4 h-4 rounded text-cyan-700 border-slate-300"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-slate-900">
+                          #{idx + 1} [{item.checkpointCode}] {item.checkpointTitle}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {item.sectionName} • {item.originalNotes || 'No audit comment'}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {/* Permission Checkbox for Audit Photos in Link */}
+              <label className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shareAllowAuditPhotos}
+                  onChange={(e) => {
+                    setShareAllowAuditPhotos(e.target.checked);
+                    setGeneratedShareUrl(null);
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded text-blue-600 border-slate-300"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Allow Original Audit Evidence Photos in Link</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500 block mt-0.5">
+                    Unchecked by default so the factory only sees checkpoint findings &amp; audit comments. Check to allow viewing original audit photos inside the link.
+                  </span>
+                </div>
+              </label>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Instructions / Note for Factory (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={shareNoteForAuditee}
+                  onChange={(e) => {
+                    setShareNoteForAuditee(e.target.value);
+                    setGeneratedShareUrl(null);
+                  }}
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-cyan-600 focus:outline-none"
+                />
+              </div>
+
+              {generatedShareUrl && (
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2.5">
+                  <div className="text-xs font-black text-emerald-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    <span>CAP Closure Link Ready!</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={generatedShareUrl}
+                      className="flex-1 px-2.5 py-2 rounded-lg bg-white border border-emerald-300 text-xs font-mono text-slate-800 select-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopyShareLink}
+                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      {copiedShareUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedShareUrl ? 'Copied!' : 'Copy'}</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleEmailShareLink}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>Email Link to Factory</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNativeShareLink}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Share via WhatsApp / Apps</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowShareModal(false)}
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer hover:bg-slate-100"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={handleGenerateCapLink}
+                disabled={generatingLink || shareSelectedCapIds.length === 0}
+                className="px-4 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-800 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>{generatingLink ? 'Generating Link...' : 'Generate CAP Closure Link'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

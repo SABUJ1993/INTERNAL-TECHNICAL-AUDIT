@@ -605,36 +605,36 @@ export const ReportView: React.FC<Props> = ({
       </div>
 
       {/* AUDIT SCORE RANGE & CATEGORY RANK (Placed right above SUMMARY) */}
-      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-2.5">
+      <div className="bg-white rounded-xl p-3 sm:p-3.5 border border-slate-200 shadow-xs space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+          <span className="text-[11px] font-black uppercase tracking-wider text-slate-700">
             Audit Score Range &amp; Rating Rank
           </span>
-          <span className="text-[11px] font-semibold text-slate-500">
+          <span className="text-[10px] font-semibold text-slate-500">
             Current Category:{' '}
             <strong className={scoreBand.textClass}>
               {scoreBand.category} ({scoreBand.rangeLabel})
             </strong>
           </span>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
           {AUDIT_SCORE_RANGES.map((tier) => {
             const isCurrent = scoreBand.category === tier.category;
             return (
               <div
                 key={tier.category}
-                className={`px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 transition-all ${
+                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 transition-all ${
                   tier.badgeClass
-                } ${isCurrent ? 'ring-2 ring-slate-900 shadow-xs font-bold' : 'opacity-85'}`}
+                } ${isCurrent ? 'ring-1.5 ring-slate-900 shadow-xs font-bold' : 'opacity-85'}`}
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${tier.dotClass}`} />
-                  <div className="min-w-0">
-                    <div className="text-xs font-black truncate">{tier.category}</div>
-                    <div className="text-[11px] font-bold opacity-85">{tier.range}</div>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${tier.dotClass}`} />
+                  <div className="min-w-0 leading-tight">
+                    <div className="text-[11px] font-black truncate">{tier.category}</div>
+                    <div className="text-[10px] font-bold opacity-85">{tier.range}</div>
                   </div>
                 </div>
-                <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-white/75 shrink-0">
+                <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-white/75 shrink-0">
                   {isCurrent ? 'Active' : tier.statusText}
                 </span>
               </div>

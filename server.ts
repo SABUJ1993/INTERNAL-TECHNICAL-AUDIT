@@ -71,6 +71,18 @@ if (!fs.existsSync(DRAFTS_DIR)) {
   } catch {}
 }
 
+const CAP_SHARES_DIR = path.join(DATA_DIR, 'cap-shares');
+if (!fs.existsSync(CAP_SHARES_DIR)) {
+  try {
+    fs.mkdirSync(CAP_SHARES_DIR, { recursive: true });
+  } catch {}
+}
+
+function getCapShareFile(shareId: string): string {
+  const safe = String(shareId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(CAP_SHARES_DIR, `${safe}.json`);
+}
+
 function getServerDraftFile(email?: string | null): string {
   const normalized = (email || '').trim().toLowerCase();
   if (!normalized) return DRAFT_FILE;
@@ -222,7 +234,7 @@ function getCurrentVersionPayload(): {
   }
   return (
     best || {
-      version: '2.15.0',
+      version: '2.16.0',
       buildTime: Date.now(),
       appName: 'Internal Technical Audit',
     }
@@ -667,6 +679,101 @@ app.delete('/api/audits/:id', (req, res) => {
   audits = audits.filter((a) => a.id !== req.params.id);
   saveAudits(audits);
   res.json({ success: true, message: 'Audit deleted successfully' });
+});
+
+// Shareable CAP Closure Link Endpoints (Auditee Portal)
+app.post('/api/cap-shares', (req, res) => {
+  const payload = req.body;
+  if (!payload || !payload.shareId || !Array.isArray(payload.capItems)) {
+    return res.status(400).json({ error: 'Invalid CAP share payload' });
+  }
+  try {
+    const file = getCapShareFile(payload.shareId);
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf-8');
+    return res.status(201).json(payload);
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Failed to store CAP share link', details: err?.message });
+  }
+});
+
+app.get('/api/cap-shares/:shareId', (req, res) => {
+  try {
+    const file = getCapShareFile(req.params.shareId);
+    if (!fs.existsSync(file)) {
+      return res.status(404).json({ error: 'CAP share link not found or expired' });
+    }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    return res.json(parsed);
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Failed to read CAP share link', details: err?.message });
+  }
+});
+
+app.post('/api/cap-shares/:shareId/submit', (req, res) => {
+  try {
+    const file = getCapShareFile(req.params.shareId);
+    const incomingShare = req.body;
+    if (!incomingShare || !Array.isArray(incomingShare.capItems)) {
+      return res.status(400).json({ error: 'Invalid CAP submission payload' });
+    }
+
+    const updatedShare = {
+      ...incomingShare,
+      shareId: req.params.shareId,
+      submittedByAuditee: true,
+      auditeeSubmittedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(file, JSON.stringify(updatedShare, null, 2), 'utf-8');
+
+    // Merge auditee CAP closure responses back into saved audit record in audits.json
+    if (updatedShare.auditId) {
+      const audits = loadAudits();
+      const idx = audits.findIndex((a) => a.id === updatedShare.auditId);
+      if (idx >= 0) {
+        const parentAudit = audits[idx];
+        const incomingMap = new Map<string, any>();
+        updatedShare.capItems.forEach((c: any) => {
+          incomingMap.set(c.id, c);
+          if (c.checkpointId) incomingMap.set(c.checkpointId, c);
+        });
+        const existingCaps = Array.isArray(parentAudit.capItems) ? [...parentAudit.capItems] : [];
+        const mergedCaps = existingCaps.map((orig: any) => {
+          const inc = incomingMap.get(orig.id) || incomingMap.get(orig.checkpointId);
+          if (!inc) return orig;
+          return {
+            ...orig,
+            rootCause: inc.rootCause,
+            correctiveAction: inc.correctiveAction,
+            responsiblePerson: inc.responsiblePerson,
+            targetDate: inc.targetDate,
+            status: inc.status,
+            closureNotes: inc.closureNotes,
+            closureImages: inc.closureImages || [],
+            verifiedBy: inc.verifiedBy || orig.verifiedBy,
+            closedAt: inc.status === 'closed' ? inc.closedAt || new Date().toISOString() : undefined,
+            auditeeSubmittedAt: inc.auditeeSubmittedAt || updatedShare.auditeeSubmittedAt,
+            auditeeSubmittedBy: inc.auditeeSubmittedBy || inc.verifiedBy,
+          };
+        });
+        updatedShare.capItems.forEach((inc: any) => {
+          if (!mergedCaps.some((m: any) => m.id === inc.id || m.checkpointId === inc.checkpointId)) {
+            mergedCaps.push(inc);
+          }
+        });
+        audits[idx] = {
+          ...parentAudit,
+          capItems: mergedCaps,
+          capUpdatedAt: updatedShare.updatedAt,
+        };
+        saveAudits(audits);
+      }
+    }
+
+    return res.json(updatedShare);
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Failed to submit CAP updates', details: err?.message });
+  }
 });
 
 // Download complete standalone offline web package / Firebase hosting build (.zip)
