@@ -1588,7 +1588,7 @@ export async function firestoreResetUserPassword(
  */
 export async function saveCapShareToFirestore(share: CapSharePayload): Promise<boolean> {
   await ensureQuotaStatusHydrated();
-  if (!db || isFirestoreWritePaused()) return false;
+  if (!db) return false;
   const path = `${CAP_SHARES_COLLECTION}/${share.shareId}`;
   try {
     const docRef = doc(db, CAP_SHARES_COLLECTION, share.shareId);
@@ -1597,8 +1597,11 @@ export async function saveCapShareToFirestore(share: CapSharePayload): Promise<b
       approxSize > 180000
         ? await offloadPayloadPhotos(`capshare_${share.shareId}`, share, share.auditorEmail)
         : share;
-    if (isFirestoreWritePaused() || !db) return false;
+    if (!db) return false;
     await withTimeout(setDoc(docRef, sanitizeForFirestore(payloadToSave)), 10000, 'Save CAP share timeout');
+    if (isFirestoreWritePaused()) {
+      resetFirestoreWritePause();
+    }
     return true;
   } catch (err) {
     if (isQuotaError(err)) {
@@ -1641,7 +1644,7 @@ export async function fetchCapShareFromFirestore(shareId: string): Promise<CapSh
  */
 export async function submitAuditeeCapUpdatesToFirestore(share: CapSharePayload): Promise<boolean> {
   const savedShare = await saveCapShareToFirestore(share);
-  if (!db || !share.auditId || isFirestoreWritePaused()) return savedShare;
+  if (!db || !share.auditId || !savedShare) return savedShare;
 
   const auditPath = `${AUDITS_COLLECTION}/${share.auditId}`;
   try {

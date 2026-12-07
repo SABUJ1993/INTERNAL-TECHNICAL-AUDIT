@@ -60,6 +60,33 @@
           window.WebSocket.CLOSING = OrigWebSocket.CLOSING;
           window.WebSocket.CLOSED = OrigWebSocket.CLOSED;
         }
+        // Self-heal Service Worker if an earlier update left workbox-precache empty while controller is active
+        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && 'caches' in window) {
+          window.addEventListener('load', function() {
+            try {
+              if (!navigator.serviceWorker.controller) return;
+              caches.keys().then(function(keys) {
+                var precacheKeys = keys.filter(function(k) { return k.indexOf('workbox-precache') !== -1; });
+                if (precacheKeys.length === 0) {
+                  navigator.serviceWorker.getRegistrations().then(function(regs) {
+                    regs.forEach(function(r) { r.unregister().catch(function(){}); });
+                  }).catch(function(){});
+                  return;
+                }
+                Promise.all(precacheKeys.map(function(k) {
+                  return caches.open(k).then(function(c) { return c.keys(); });
+                })).then(function(lists) {
+                  var totalEntries = lists.reduce(function(acc, list) { return acc + list.length; }, 0);
+                  if (totalEntries === 0) {
+                    navigator.serviceWorker.getRegistrations().then(function(regs) {
+                      regs.forEach(function(r) { r.unregister().catch(function(){}); });
+                    }).catch(function(){});
+                  }
+                }).catch(function(){});
+              }).catch(function(){});
+            } catch (e) {}
+          });
+        }
       })();
     </script>
     <title>Internal Technical Audit</title>

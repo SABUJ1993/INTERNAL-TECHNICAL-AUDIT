@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Copy,
+  Download,
   Images,
   Lock,
   RefreshCw,
@@ -38,6 +40,8 @@ export const PublicCapClosureView: React.FC<Props> = ({ shareId, onExitToLogin }
   const [capItems, setCapItems] = useState<CapItem[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [submittedAt, setSubmittedAt] = useState<string | null>(null);
+  const [submitSyncMode, setSubmitSyncMode] = useState<'cloud' | 'offline-fallback' | null>(null);
+  const [copiedSummary, setCopiedSummary] = useState(false);
   const [previewEvidence, setPreviewEvidence] = useState<CheckpointEvidence | null>(null);
 
   const cameraInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -143,16 +147,63 @@ export const PublicCapClosureView: React.FC<Props> = ({ shareId, onExitToLogin }
     if (!shareData) return;
     try {
       setSubmitting(true);
-      const updated = await submitAuditeeCapClosure({
+      const { payload, cloudSaved, serverSaved } = await submitAuditeeCapClosure({
         ...shareData,
         capItems,
       });
-      setShareData(updated);
-      setCapItems(updated.capItems);
-      setSubmittedAt(updated.auditeeSubmittedAt || new Date().toISOString());
+      setShareData(payload);
+      setCapItems(payload.capItems);
+      setSubmittedAt(payload.auditeeSubmittedAt || new Date().toISOString());
+      setSubmitSyncMode(cloudSaved || serverSaved ? 'cloud' : 'offline-fallback');
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleDownloadJsonResponse = () => {
+    if (!shareData) return;
+    const exportObj: CapSharePayload = {
+      ...shareData,
+      capItems,
+      submittedByAuditee: true,
+      auditeeSubmittedAt: submittedAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(exportObj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (shareData.factoryName || 'Factory').replace(/[^a-zA-Z0-9_-]/g, '_');
+    a.download = `CAP_Response_${safeName}_${shareData.reportNo || shareData.shareId}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyClosureSummary = () => {
+    if (!shareData) return;
+    const lines = [
+      `CAP CLOSURE RESPONSE — ${shareData.factoryName} (${shareData.reportNo})`,
+      `Date: ${new Date().toLocaleDateString()}`,
+      '',
+      ...capItems.map((c, idx) =>
+        [
+          `${idx + 1}. [${c.checkpointCode}] ${c.checkpointTitle} (${c.sectionName})`,
+          `   Status: ${c.status.toUpperCase()}`,
+          `   RCA: ${c.rootCause || '-'}`,
+          `   CAP: ${c.correctiveAction || '-'}`,
+          `   Responsible: ${c.responsiblePerson || '-'} | Target: ${c.targetDate || '-'}`,
+          c.closureNotes ? `   Remarks: ${c.closureNotes}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      ),
+    ];
+    navigator.clipboard?.writeText(lines.join('\n')).then(() => {
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2500);
+    });
   };
 
   if (loading) {
@@ -257,13 +308,45 @@ export const PublicCapClosureView: React.FC<Props> = ({ shareId, onExitToLogin }
             </div>
           )}
 
-          {submittedAt && (
+          {submittedAt && submitSyncMode !== 'offline-fallback' && (
             <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
                 <strong>CAP Responses Submitted Successfully!</strong> Your Root Cause, Corrective Action Plan, and closure photos have been synced with the auditor (Last submitted:{' '}
                 {new Date(submittedAt).toLocaleString()}).
               </span>
+            </div>
+          )}
+
+          {submittedAt && submitSyncMode === 'offline-fallback' && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="block">Cloud Database Limit Reached — Download &amp; Send Your Response</strong>
+                  <span>
+                    Your CAP responses are ready, but automatic cloud upload is temporarily paused for today. Please download the response file or copy the summary below and send it to your auditor via Email or WhatsApp.
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadJsonResponse}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download CAP Response (.json)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyClosureSummary}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedSummary ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSummary ? 'Summary Copied!' : 'Copy Summary Text'}</span>
+                </button>
+              </div>
             </div>
           )}
 

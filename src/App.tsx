@@ -68,6 +68,7 @@ import { ShareAppModal } from './components/ShareAppModal';
 import { PhotoActionModal, PhotoLocation } from './components/PhotoActionModal';
 import { EmailDispatchModal } from './components/EmailDispatchModal';
 import { PublicCapClosureView } from './components/PublicCapClosureView';
+import { extractCapShareIdFromLocation } from './utils/capShareCodec';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { UpdateNotificationToast } from './components/UpdateNotificationToast';
 
@@ -117,10 +118,19 @@ function normalizeAuditSections(rawSections: AuditSection[]): AuditSection[] {
 }
 
 export default function App() {
-  const [capShareId, setCapShareId] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    return new URLSearchParams(window.location.search).get('capClose');
-  });
+  const [capShareId, setCapShareId] = useState<string | null>(() => extractCapShareIdFromLocation());
+
+  useEffect(() => {
+    const syncCapFromUrl = () => {
+      setCapShareId(extractCapShareIdFromLocation());
+    };
+    window.addEventListener('popstate', syncCapFromUrl);
+    window.addEventListener('hashchange', syncCapFromUrl);
+    return () => {
+      window.removeEventListener('popstate', syncCapFromUrl);
+      window.removeEventListener('hashchange', syncCapFromUrl);
+    };
+  }, []);
   const [currentUser, setCurrentUser] = useState<AuditorUser | null>(() => getCurrentUser());
   const [currentTab, setCurrentTab] = useState<AppTab>(() => {
     const user = getCurrentUser();
@@ -1761,6 +1771,7 @@ export default function App() {
             if (typeof window !== 'undefined') {
               const url = new URL(window.location.href);
               url.searchParams.delete('capClose');
+              url.hash = '';
               window.history.replaceState({}, '', url.toString());
             }
           }}

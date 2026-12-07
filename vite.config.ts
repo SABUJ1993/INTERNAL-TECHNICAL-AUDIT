@@ -5,7 +5,7 @@ import path from 'path';
 import { defineConfig, Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const APP_VERSION = '2.16.0';
+const APP_VERSION = '2.17.0';
 const BUILD_TIME = Date.now();
 const RAW_BASE_PATH = process.env.VITE_BASE_PATH || '/';
 const BASE_PATH = RAW_BASE_PATH.endsWith('/') ? RAW_BASE_PATH : `${RAW_BASE_PATH}/`;
@@ -98,11 +98,19 @@ export default defineConfig(() => {
           skipWaiting: true,
           globIgnores: ['**/version.json', '**/version*.json'],
           navigateFallback: `${BASE_PATH}index.html`,
-          navigateFallbackDenylist: [/^\/api\//, /version\.json/],
+          navigateFallbackDenylist: [/^\/api\//, /version\.json/, /[?&]capClose=/],
           runtimeCaching: [
             {
               urlPattern: /\/(version\.json|api\/version)/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({ request }) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'ita-html-pages-v1',
+                networkTimeoutSeconds: 5,
+              },
             },
           ],
         },

@@ -1,4 +1,5 @@
 import { AuditReportData, AuditorUser, CapItem, CapSharePayload, CheckpointEvidence } from '../types/audit';
+import { decodeCapShareFromHash, encodeCapShareForHash } from '../utils/capShareCodec';
 import {
   saveDraftToIndexedDB,
   loadDraftFromIndexedDB,
@@ -1402,7 +1403,14 @@ export async function createCapClosureShareLink(params: {
   allowAuditPhotos: boolean;
   noteForAuditee?: string;
   selectedSectionIds?: string[];
-}): Promise<{ shareId: string; url: string; payload: CapSharePayload }> {
+}): Promise<{
+  shareId: string;
+  url: string;
+  payload: CapSharePayload;
+  cloudSaved: boolean;
+  serverSaved: boolean;
+  embeddedFallback: boolean;
+}> {
   const { report, selectedCapItems, allowAuditPhotos, noteForAuditee, selectedSectionIds } = params;
   const nowIso = new Date().toISOString();
   const shareId = `cap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1457,25 +1465,38 @@ export async function createCapClosureShareLink(params: {
     updatedAt: nowIso,
   };
 
-  // Persist to Firestore & Express backend in parallel
-  await Promise.allSettled([
+  // Persist to Firestore & Express backend in parallel and track actual persistence
+  const [cloudSaveRes, serverSaveRes] = await Promise.allSettled([
     saveCapShareToFirestore(payload),
     (async () => {
-      if (await isBackendServerAvailable()) {
-        await fetch('/api/cap-shares', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-      }
+      if (!(await isBackendServerAvailable())) return false;
+      const res = await fetch('/api/cap-shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      return res.ok;
     })(),
   ]);
 
+  const cloudSaved = cloudSaveRes.status === 'fulfilled' && cloudSaveRes.value === true;
+  const serverSaved = serverSaveRes.status === 'fulfilled' && serverSaveRes.value === true;
+
   const base = import.meta.env.BASE_URL || '/';
   const normalizedBase = base.endsWith('/') ? base : `${base}/`;
-  const url = `${window.location.origin}${normalizedBase}?capClose=${encodeURIComponent(shareId)}`;
+  let url = `${window.location.origin}${normalizedBase}?capClose=${encodeURIComponent(shareId)}`;
+  let embeddedFallback = false;
 
-  return { shareId, url, payload };
+  // If Firestore quota / offline prevented remote persistence, embed compact compressed payload in URL hash
+  if (!cloudSaved && !serverSaved) {
+    const encoded = await encodeCapShareForHash(payload);
+    if (encoded) {
+      url = `${url}#p=${encoded}`;
+      embeddedFallback = true;
+    }
+  }
+
+  return { shareId, url, payload, cloudSaved, serverSaved, embeddedFallback };
 }
 
 export async function fetchCapClosureShare(shareId: string): Promise<CapSharePayload | null> {
@@ -1501,10 +1522,27 @@ export async function fetchCapClosureShare(shareId: string): Promise<CapSharePay
     const serverTs = new Date(serverData.updatedAt || 0).getTime();
     return cloudTs >= serverTs ? cloudData : serverData;
   }
-  return cloudData || serverData || null;
+  if (cloudData || serverData) {
+    return cloudData || serverData || null;
+  }
+
+  // Fallback: read self-contained compressed payload from URL hash (#p=...) if cloud doc is unavailable
+  const hashPayload = await decodeCapShareFromHash();
+  if (hashPayload && (!hashPayload.shareId || hashPayload.shareId === shareId)) {
+    return {
+      ...hashPayload,
+      shareId: hashPayload.shareId || shareId,
+    };
+  }
+  return null;
 }
 
-export async function submitAuditeeCapClosure(sharePayload: CapSharePayload): Promise<CapSharePayload> {
+export async function submitAuditeeCapClosure(sharePayload: CapSharePayload): Promise<{
+  payload: CapSharePayload;
+  cloudSaved: boolean;
+  serverSaved: boolean;
+  quotaExceeded: boolean;
+}> {
   const nowIso = new Date().toISOString();
   const updated: CapSharePayload = {
     ...sharePayload,
@@ -1519,18 +1557,22 @@ export async function submitAuditeeCapClosure(sharePayload: CapSharePayload): Pr
     })),
   };
 
-  await Promise.allSettled([
+  const [cloudRes, serverRes] = await Promise.allSettled([
     submitAuditeeCapUpdatesToFirestore(updated),
     (async () => {
-      if (await isBackendServerAvailable()) {
-        await fetch(`/api/cap-shares/${encodeURIComponent(updated.shareId)}/submit`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updated),
-        });
-      }
+      if (!(await isBackendServerAvailable())) return false;
+      const res = await fetch(`/api/cap-shares/${encodeURIComponent(updated.shareId)}/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+      return res.ok;
     })(),
   ]);
 
-  return updated;
+  const cloudSaved = cloudRes.status === 'fulfilled' && cloudRes.value === true;
+  const serverSaved = serverRes.status === 'fulfilled' && serverRes.value === true;
+  const quotaExceeded = !cloudSaved && isFirestoreWritePaused();
+
+  return { payload: updated, cloudSaved, serverSaved, quotaExceeded };
 }

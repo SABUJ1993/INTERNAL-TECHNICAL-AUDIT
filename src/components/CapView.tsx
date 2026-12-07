@@ -97,7 +97,9 @@ export const CapView: React.FC<Props> = ({
   );
   const [generatingLink, setGeneratingLink] = useState(false);
   const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
+  const [shareLinkMode, setShareLinkMode] = useState<'cloud' | 'portable' | null>(null);
   const [copiedShareUrl, setCopiedShareUrl] = useState(false);
+  const [importStatusMsg, setImportStatusMsg] = useState<string | null>(null);
 
   const cameraInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const galleryInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -261,7 +263,9 @@ export const CapView: React.FC<Props> = ({
     setShareSelectedCapIds(pendingIds.length > 0 ? pendingIds : capItems.map((c) => c.id));
     setShareAllowAuditPhotos(false);
     setGeneratedShareUrl(null);
+    setShareLinkMode(null);
     setCopiedShareUrl(false);
+    setImportStatusMsg(null);
     setShowShareModal(true);
   };
 
@@ -270,10 +274,14 @@ export const CapView: React.FC<Props> = ({
     if (chosen.length === 0) return;
     try {
       setGeneratingLink(true);
-      // Persist latest CAP items on parent audit first so factory submission merges cleanly
-      await commitCapChange(capItems);
+      // Persist latest CAP items locally & to cloud if not already saved
+      try {
+        if (!report.capItems || report.capItems.length !== capItems.length) {
+          await commitCapChange(capItems);
+        }
+      } catch {}
       const selectedSectionIds = Array.from(new Set(chosen.map((c) => c.sectionId)));
-      const { url } = await createCapClosureShareLink({
+      const { url, cloudSaved, serverSaved } = await createCapClosureShareLink({
         report,
         selectedCapItems: chosen,
         allowAuditPhotos: shareAllowAuditPhotos,
@@ -281,8 +289,51 @@ export const CapView: React.FC<Props> = ({
         selectedSectionIds,
       });
       setGeneratedShareUrl(url);
+      setShareLinkMode(cloudSaved || serverSaved ? 'cloud' : 'portable');
     } finally {
       setGeneratingLink(false);
+    }
+  };
+
+  const handleImportFactoryCapFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const incomingList: CapItem[] = Array.isArray(parsed?.capItems) ? parsed.capItems : [];
+      if (incomingList.length === 0) {
+        setImportStatusMsg('No CAP items found in selected file.');
+        return;
+      }
+      const incomingMap = new Map<string, CapItem>();
+      incomingList.forEach((c) => {
+        incomingMap.set(c.id, c);
+        if (c.checkpointId) incomingMap.set(c.checkpointId, c);
+      });
+      const merged = capItems.map((orig) => {
+        const inc = incomingMap.get(orig.id) || incomingMap.get(orig.checkpointId);
+        if (!inc) return orig;
+        return {
+          ...orig,
+          rootCause: inc.rootCause ?? orig.rootCause,
+          correctiveAction: inc.correctiveAction ?? orig.correctiveAction,
+          responsiblePerson: inc.responsiblePerson ?? orig.responsiblePerson,
+          targetDate: inc.targetDate ?? orig.targetDate,
+          status: inc.status ?? orig.status,
+          closureNotes: inc.closureNotes ?? orig.closureNotes,
+          closureImages: inc.closureImages?.length ? inc.closureImages : orig.closureImages,
+          verifiedBy: inc.verifiedBy || orig.verifiedBy,
+          closedAt: inc.status === 'closed' ? inc.closedAt || new Date().toISOString() : undefined,
+          auditeeSubmittedAt: inc.auditeeSubmittedAt || new Date().toISOString(),
+          auditeeSubmittedBy: inc.auditeeSubmittedBy || inc.verifiedBy,
+        };
+      });
+      await commitCapChange(merged);
+      setImportStatusMsg(`Imported ${incomingList.length} factory CAP response item(s) successfully.`);
+    } catch {
+      setImportStatusMsg('Invalid CAP response file. Please upload the .json file sent by the factory.');
     }
   };
 
@@ -1731,17 +1782,42 @@ export const CapView: React.FC<Props> = ({
               </div>
 
               {generatedShareUrl && (
-                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2.5">
-                  <div className="text-xs font-black text-emerald-900 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                    <span>CAP Closure Link Ready!</span>
+                <div
+                  className={`p-3.5 rounded-xl border space-y-2.5 ${
+                    shareLinkMode === 'portable'
+                      ? 'bg-amber-50 border-amber-200'
+                      : 'bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  <div
+                    className={`text-xs font-black flex items-center gap-1.5 ${
+                      shareLinkMode === 'portable' ? 'text-amber-900' : 'text-emerald-900'
+                    }`}
+                  >
+                    <CheckCircle2
+                      className={`w-4 h-4 ${
+                        shareLinkMode === 'portable' ? 'text-amber-600' : 'text-emerald-600'
+                      }`}
+                    />
+                    <span>
+                      {shareLinkMode === 'portable'
+                        ? 'Portable CAP Closure Link Ready (Cloud Quota Fallback)'
+                        : 'CAP Closure Link Ready (Cloud Synced)!'}
+                    </span>
                   </div>
+                  {shareLinkMode === 'portable' && (
+                    <p className="text-[11px] text-amber-800 leading-snug">
+                      Daily cloud database write limit is currently full, so all selected CAP items and audit comments are embedded directly inside this link. The factory can open it right away and send back their response.
+                    </p>
+                  )}
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
                       readOnly
                       value={generatedShareUrl}
-                      className="flex-1 px-2.5 py-2 rounded-lg bg-white border border-emerald-300 text-xs font-mono text-slate-800 select-all"
+                      className={`flex-1 px-2.5 py-2 rounded-lg bg-white border text-xs font-mono text-slate-800 select-all ${
+                        shareLinkMode === 'portable' ? 'border-amber-300' : 'border-emerald-300'
+                      }`}
                     />
                     <button
                       type="button"
@@ -1772,6 +1848,26 @@ export const CapView: React.FC<Props> = ({
                   </div>
                 </div>
               )}
+
+              {/* Import Offline Factory CAP Response File (.json) */}
+              <div className="p-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] text-slate-600">
+                  <strong className="text-slate-800 block">Received an offline CAP response file (.json)?</strong>
+                  <span>Import factory RCA, corrective actions &amp; closure photos directly into this audit.</span>
+                  {importStatusMsg && (
+                    <span className="block mt-1 font-bold text-emerald-700">{importStatusMsg}</span>
+                  )}
+                </div>
+                <label className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-bold cursor-pointer shrink-0">
+                  <span>Import .json Response</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportFactoryCapFile}
+                    className="hidden"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">

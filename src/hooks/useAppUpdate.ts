@@ -9,7 +9,7 @@ export interface UpdateInfo {
 }
 
 // Built-in bundle baseline version & timestamp
-const CURRENT_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.16.0';
+const CURRENT_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.17.0';
 const CURRENT_APP_BUILD_TIME =
   typeof __APP_BUILD_TIME__ !== 'undefined' ? Number(__APP_BUILD_TIME__) : 1793784180000;
 
@@ -219,11 +219,16 @@ export function useAppUpdate(onBeforeReload?: () => Promise<void> | void) {
         }
       }
 
-      // 2. Clear Service Worker static caches only (IndexedDB & localStorage remain untouched)
+      // 2. Clear only non-precache runtime caches (never delete active workbox-precache while SW is controlling,
+      // which would cause NavigationRoute /index.html lookups to fail with ERR_FAILED; Workbox cleans old precaches automatically)
       if ('caches' in window) {
         try {
           const keys = await caches.keys();
-          await Promise.all(keys.map((k) => caches.delete(k)));
+          await Promise.all(
+            keys
+              .filter((k) => !k.includes('workbox-precache'))
+              .map((k) => caches.delete(k))
+          );
         } catch {
           // ignore
         }
